@@ -33,7 +33,7 @@ try {
     args.push(win ? '/CONSTANT' : '--constant', constant);
   }
   console.log(`build: compiling "${source}"`);
-  const result = spawnSync(compiler, args, { stdio: 'inherit', windowsHide: true });
+  const result = spawnSync(compiler, args, { stdio: 'inherit', windowsHide: true, timeout: 300000 });
   if (result.error || result.status !== 0 || !existsSync(output)) {
     throw new Error(`compile FAILED: ${result.error?.message || `exit ${result.status}; expected ${output}`}`);
   }

@@ -7,10 +7,7 @@
 #
 # Output layout:
 #   dist/pbmcp
-#   dist/index-*.json        newest repo-root index-*.json copied verbatim -
-#                            a working docs-index drop-in (the loader's glob is
-#                            index-*.json; plain index.json is ignored). When
-#                            none exists the binary's embedded placeholder covers.
+#   dist/index.json         generated documentation matching the build compiler
 #   dist/README.md
 #   dist/INSTALL.md
 #   dist/LICENSE

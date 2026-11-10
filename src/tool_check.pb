@@ -9,7 +9,7 @@
 ; here because tool_run.pb is included after this file.
 ;
 ; Pipeline semantics:
-;   - compile the original source path so relative includes and resources resolve
+;   - compile a staged project copy so relative includes and resources resolve
 ;   - the user's source file is NEVER modified; output stays in a temp directory
 ;   - compiler cwd = the temp dir (5.73 drops stray artifacts into cwd)
 ;   - /CHECK: syntax check only; /CONSOLE /EXE <abs>: build without launching
@@ -17,8 +17,7 @@
 ;     motivated the whole pipeline; verified harmless-but-correct on 6.40)
 ;   - one retry for the known assembler write failure caused by file locks
 ;   - per-run jobs/groups terminate contained descendants on success, timeout, or server exit
-;   - temp dir always cleaned (retry with backoff; fresh exes are briefly
-;     AV-locked); cleanup failure is never surfaced
+;   - cleanup retries with backoff; retained temp directories are reported on stderr
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header).
 ; ---------------------------------------------------------------------------
@@ -1139,7 +1138,7 @@ Procedure MakeTempCopy(SourceFile$, ProjectRoot$, *t.TempCopyT)
 
   stage\entries = 0 : stage\bytes = 0
   If Not ProjectVisitDirectory(*t\sourceRoot, *t\root, 0, @stage, #True)
-    *t\error = "project staging failed: " + stage\error + "; partial staged files were discarded"
+    *t\error = "project staging failed: " + stage\error
     CleanupTempDir(*t\dir)
     *t\dir = "" : *t\root = ""
     ProcedureReturn
@@ -1176,10 +1175,11 @@ Procedure CleanupTempDir(Dir$)
     Else : delay = 500
     EndIf
     If delay > 0 : Delay(delay) : EndIf
-    If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force)
+    If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force) Or FileSize(Dir$) = -1
       ProcedureReturn
     EndIf
   Next
+  ConsoleError("pbmcp: could not remove temporary workspace: " + Dir$)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -1470,12 +1470,12 @@ Procedure BpScan(SourceText$, List Notes$())
     If (w$ = "goto" Or w$ = "gosub") And gotoLine = 0 : gotoLine = i : EndIf
     If w$ = "enableexplicit" : explicitSeen = #True : EndIf
     ; depth: any stripped line containing endprocedure exits (nets zero for
-    ; one-line `Procedure X() : EndProcedure`); first word "procedure" enters.
+    ; one-line `Procedure X() : EndProcedure`); Procedure/ProcedureC enters.
     ; Mid-line `: EndProcedure` and a macro-local `Procedure` without an
     ; EndProcedure in the same macro are the known tradeoffs - best-effort lint.
     If FindString(LCase(s$), "endprocedure", 1) > 0
       inProc = #False
-    ElseIf w$ = "procedure"
+    ElseIf w$ = "procedure" Or w$ = "procedurec"
       inProc = #True
     EndIf
     start = nextLine + 1

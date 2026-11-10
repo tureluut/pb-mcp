@@ -8,10 +8,7 @@ rem Usage:  make-dist.cmd
 rem
 rem Output layout:
 rem   dist\pbmcp.exe
-rem   dist\index-*.json       newest repo-root index-*.json copied verbatim -
-rem                           a working docs-index drop-in (the loader's glob is
-rem                           index-*.json; plain index.json is ignored). When
-rem                           none exists the binary's embedded placeholder covers.
+rem   dist\index.json         generated documentation matching the build compiler
 rem   dist\README.md
 rem   dist\INSTALL.md
 rem   dist\LICENSE

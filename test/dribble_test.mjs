@@ -9,7 +9,9 @@ const earlyExit = await dribble(process.execPath, ['-e', 'process.exit(7)'], Buf
 assert.notEqual(earlyExit.status, 0);
 const closedPipe = await dribble(process.execPath,
   ['-e', 'process.stdin.destroy(); setTimeout(() => process.exit(7), 1000)'], Buffer.alloc(100000));
-assert.match(closedPipe.error, /EPIPE|EOF|ECONNRESET/);
+// Windows may report child exit before a pending stdin write reports a pipe error.
+if (closedPipe.error) assert.match(closedPipe.error, /EPIPE|EOF|ECONNRESET/);
+else assert.equal(closedPipe.status, 7);
 const missing = await dribble(process.execPath + '-missing', [], input);
 assert.match(missing.error, /ENOENT/);
 const timeout = await dribble(process.execPath, ['-e', 'process.stdin.resume(); setInterval(() => {}, 1000)'], input, { timeoutMs: 150 });

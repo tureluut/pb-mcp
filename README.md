@@ -60,6 +60,7 @@ selected compiler version, and indexes the help from that installation before
 compiling the final executable. It checks the manual's own version in
 `MainGuide/history.html`; missing help, unknown versions, version mismatches,
 extraction failures, or incomplete command coverage fail the build.
+The final server compilation has a five-minute timeout.
 
 The first build compiles a temporary scanner, extracts/parses the local help,
 then embeds the resulting `src/pbdocs-index.json` in the final executable.
@@ -132,7 +133,9 @@ interpretation; the root only selects what gets staged:
   entry file and runs with that directory as cwd, so executable-relative DLL
   placement (`GetPathPart(ProgramFilename())`) works as in a native build.
   Files the program writes are ephemeral: they live in the workspace and are
-  deleted with it. Nothing is copied back — migrate outputs explicitly if
+  deleted with it. Cleanup retries briefly; if a file lock prevents deletion,
+  the retained workspace path is reported on stderr without changing the tool
+  result. Nothing is copied back — migrate outputs explicitly if
   you relied on the old write-into-the-source-tree behavior.
 - **External dependencies** — anything outside the root (SDK DLLs, data on
   another drive) must be moved/vendored inside the root or encompassed by a

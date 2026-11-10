@@ -184,6 +184,10 @@ writeFileSync(escaped, '\uFEFF' + [
 ].join('\n'));
 const escapedResult = ok(invoke('pb_check', { file: escaped }));
 assert.match(escapedResult, /Best practices \(1\):\r?\nLine 6: `Global` inside a procedure/);
+const callback = join(scratch, 'callback.pb');
+writeFileSync(callback, '\uFEFFEnableExplicit\nProcedureC.i Callback()\n  Global hidden.i\nEndProcedure\nGlobal outside.i\n');
+assert.match(ok(invoke('pb_check', { file: callback })),
+  /Best practices \(1\):\r?\nLine 3: `Global` inside a procedure/);
 
 const large = join(scratch, 'large.pb');
 writeFileSync(large, 'EnableExplicit\n' + '; padding\n'.repeat(50000));
@@ -350,6 +354,24 @@ writeFileSync(captureSource, '\uFEFFEnableExplicit\n' + includes.map(name =>
   `XIncludeFile "${join(root, 'src', name + '.pb')}"`).join('\n') + `
 If ProgramParameter(0) = "--job-worker" : End RunJobWorker() : EndIf
 If OpenConsole() = 0 : End 1 : EndIf
+CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+  If ProgramParameter(0) = "cleanup"
+    CleanupTempDir("")
+    CleanupTempDir("${scratch}/already-removed")
+    Define cleanupDir.s = "${scratch}/locked-workspace"
+    If CreateDirectory(cleanupDir) = 0 : End 30 : EndIf
+    Define lockedFile.i = CreateFile(#PB_Any, cleanupDir + "/locked.txt")
+    If lockedFile = 0 : End 31 : EndIf
+    CleanupTempDir(cleanupDir)
+    If FileSize(cleanupDir) <> -2 : End 32 : EndIf
+    CloseFile(lockedFile)
+    CleanupTempDir(cleanupDir)
+    If FileSize(cleanupDir) <> -1 : End 33 : EndIf
+    PrintN("cleanup recovered")
+    CloseConsole()
+    End 0
+  EndIf
+CompilerEndIf
 Define captured.RunResT
 RunProcessCapture("${stderrExe}", "", "${scratch}", 10000, @captured)
 Define marker$ = Chr(10) + "…[stderr truncated at 4 MB]"
@@ -409,4 +431,10 @@ const captured = spawnSync(captureExe, [], { env, encoding: 'utf8', timeout: 150
 assert.equal(captured.status, 0, `capture probe exit ${captured.status}: ${captured.stdout}${captured.stderr}`);
 assert.match(captured.stdout, /stderr capture bounded/);
 console.log(captured.stdout.trim());
-console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, escaped-string lint, compiler failures, metrics paths, args, stderr caps/UTF-8/deadlines); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);
+if (win) {
+  const cleanup = spawnSync(captureExe, ['cleanup'], { env, encoding: 'utf8', timeout: 10000, windowsHide: true });
+  assert.equal(cleanup.status, 0, `cleanup probe exit ${cleanup.status}: ${cleanup.stdout}${cleanup.stderr}`);
+  assert.equal(cleanup.stdout.trim(), 'cleanup recovered');
+  assert.equal(cleanup.stderr.trim(), `pbmcp: could not remove temporary workspace: ${scratch}/locked-workspace`);
+}
+console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, stderr caps/UTF-8/deadlines, cleanup diagnostics); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);

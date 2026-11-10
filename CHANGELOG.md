@@ -65,6 +65,8 @@
 
 ### Changed
 
+- Final server compilation has a five-minute timeout; timed-out builds discard
+  their private index snapshot and do not publish a package index.
 - Compiler checks validate and stage the project before reading source text;
   staged source reads poll cancellation and have a 15-second deadline.
 - Linux project copies retain file permissions, including executable helpers.
@@ -113,6 +115,12 @@
 
 ### Fixed
 
+- Failed temporary-workspace cleanup reports the retained path on stderr without
+  changing tool results. Empty or already-removed paths remain quiet.
+- Best-practice notes detect `Global` declarations inside `ProcedureC` callbacks.
+- Distribution-script headers describe the generated, compiler-matched `index.json`.
+- The broken-pipe regression accepts the expected child exit when Windows
+  reports it before a pending stdin write reports a pipe error.
 - HTTP validates raw UTF-8 and JSON limits before parsing or accepting
   notifications/responses, and honors valid positive `Accept` quality values.
 - Project staging processes pings and cancellation during validation and copying,

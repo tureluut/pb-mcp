@@ -104,4 +104,43 @@ for (const [tag, build, result, revision] of [
   assert.equal(JSON.parse(readFileSync(build.index, 'utf8')).purebasicVersion, tag);
 }
 assert.equal(JSON.parse(readFileSync(join(project, 'src', 'pbdocs-index.json'), 'utf8')).purebasicVersion, 'B');
-console.log('build isolation passed (real compiler, numeric clean/dirty revisions, overlapping indexes and matching packaged snapshots)');
+
+const hangSource = join(project, 'hang-compiler.pb');
+const hangCompiler = join(bin, 'hang-compiler' + suffix);
+writeFileSync(hangSource, '\uFEFFEnableExplicit\nDelay(60000)\n');
+const hangBuild = spawnSync(compiler, win ? ['/CONSOLE', hangSource, '/EXE', hangCompiler]
+  : ['--console', hangSource, '--output', hangCompiler], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+assert.equal(hangBuild.status, 0, hangBuild.stdout + hangBuild.stderr + String(hangBuild.error || ''));
+const timeoutHook = join(project, 'timeout-hook.cjs');
+const snapshotLog = join(project, 'timeout-snapshot.txt');
+writeFileSync(timeoutHook, `
+const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
+const { syncBuiltinESMExports } = require('node:module');
+const { writeFileSync } = require('node:fs');
+const spawnSync = childProcess.spawnSync;
+childProcess.spawnSync = (command, args, options) => {
+  if (command === ${JSON.stringify(hangCompiler)}) {
+    assert.ok(Number.isInteger(options.timeout) && options.timeout > 0 && options.timeout <= 300000,
+      'final compiler must have a timeout of at most five minutes');
+    writeFileSync(${JSON.stringify(snapshotLog)}, args.find(arg => arg.startsWith('PBMCP_INDEX$=')).slice('PBMCP_INDEX$='.length));
+    // Exercise the real hanging process without waiting for the production deadline.
+    options = { ...options, timeout: 150 };
+  }
+  return spawnSync(command, args, options);
+};
+syncBuiltinESMExports();
+`);
+const timeoutOutput = join(project, 'timeout-output' + suffix);
+const timeoutIndex = join(project, 'timeout-index.json');
+const timedOut = spawnSync(process.execPath, ['--require', timeoutHook, join(project, 'tools', 'build.mjs'),
+  hangCompiler, join(project, 'src', 'main.pb'), timeoutOutput], {
+  encoding: 'utf8', windowsHide: true, timeout: 10000,
+  env: { ...process.env, PBMCP_TEST_INDEX: 'timeout', PBMCP_INDEX_OUT: timeoutIndex },
+});
+assert.equal(timedOut.status, 1, timedOut.stdout + timedOut.stderr + String(timedOut.error || ''));
+assert.match(timedOut.stderr, /compile FAILED:.*ETIMEDOUT/);
+assert.equal(existsSync(timeoutOutput), false, 'timed-out compiler produced an executable');
+assert.equal(existsSync(timeoutIndex), false, 'timed-out compiler published a package index');
+assert.equal(existsSync(readFileSync(snapshotLog, 'utf8')), false, 'timed-out build leaked its private index snapshot');
+console.log('build isolation passed (real compiler, numeric clean/dirty revisions, overlapping indexes, matching packaged snapshots, hanging compiler timeout/cleanup)');
