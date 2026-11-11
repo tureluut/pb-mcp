@@ -12,6 +12,9 @@ dependencies (no Node, no npx).
 - Author: **Tureluut** — [www.tureluut.be](https://www.tureluut.be)
 - License: **MIT** (see [LICENSE](LICENSE))
 
+These are historical measurements. Use the [local benchmark](#local-benchmark)
+to measure the current build on your own machine.
+
 ## Tools
 
 | Tool             | Description                                                                                                                                                                                                        |
@@ -20,7 +23,7 @@ dependencies (no Node, no npx).
 | `pb_command`     | Full command documentation: syntax, parameters, return value, remarks, example, OS, and related commands. Reference-page titles and aliases return bounded local text with the official source URL. Older indexes retain a URL fallback until rebuilt. |
 | `pb_check`       | Syntax-check a `.pb` file with the **real compiler**. Reports total processing time, compiler warnings, and structured errors with line numbers, high-confidence hints on common beginner errors, and always-on best-practice notes (missing `EnableExplicit`, `Global` inside procedures, `Goto`/`Gosub`). The file's project tree is staged to a bounded temporary workspace (see [Project staging](#project-staging)); originals are never modified.                                                                                                     |
 | `pb_run`         | Compile and run a console program, reporting compiler warnings and capturing stdout. Accepts `args[]` and `timeoutMs` (default 15000, max 60000). Console programs only; the program runs inside the staged copy with the entry file's directory as its working directory, so relative resources and executable-relative DLLs come from the copied project. Generated files are ephemeral and removed with the workspace. |
-| `pb_version`     | Report the server version, MCP protocol version, detected PureBasic compiler version + install path, and the docs-index version + build date + entry counts. Takes no arguments.                                     |
+| `pb_version`     | Report the server version + executable path, MCP protocol version, detected PureBasic compiler version + install path, and the docs-index version + build date + entry counts. Takes no arguments.                                     |
 
 The docs tools answer from a docs index built by the repo's Node tooling
 (see [Build from source](#build-from-source-including-the-json-index)).
@@ -207,6 +210,7 @@ run `./build.cmd` or `bash build.sh`, then run the relevant standalone tests:
 | Online crawler | `node test/crawler.mjs` |
 | Build or packaging scripts | `node test/build.mjs`, `node test/build_isolation.mjs`, `node test/package_docs_test.mjs`, and `node test/packaging.mjs` |
 | Source encoding gate | `node test/encoding.mjs` |
+| HTTP credential provisioning instructions | `node test/credentials.mjs` |
 
 Crawler-only edits need no server rebuild; that test uses a local HTTP fixture.
 Standalone server tests use the root executable unless `PBMCP_EXE` selects
@@ -214,9 +218,11 @@ another build. Check that override before testing so it points at the new binary
 The full suite prints the selected executable and its version, including the
 source revision, before running checks.
 When using the default executable, it stops before testing if that binary's
-known commit differs from the checkout's `HEAD`. Explicit `PBMCP_EXE` targets
-are exempt; this check does not detect uncommitted source changes within the
-same commit.
+known commit differs from the checkout's `HEAD` or its source fingerprint
+differs from the current build inputs, including uncommitted changes. The
+fingerprint covers `src/*.pb`, the embedded docs index, and the shared build
+helper. Older Git builds without a fingerprint must be rebuilt. Explicit
+`PBMCP_EXE` targets remain exempt.
 The full suite includes 1,200 startup/shutdown sessions and deliberate timeout
 tests; run it at the acceptance gate below rather than after every small edit.
 
@@ -243,6 +249,27 @@ The test uses loopback connections and a temporary local certificate authority;
 it needs no public endpoint or hosted CI. Without `CADDY_EXE`, the ordinary
 acceptance suite skips gateway integration. `REQUIRE_HTTP_GATEWAY=1` makes a
 missing executable fail the check.
+
+### Local benchmark
+
+After building the server, run from Git Bash on Windows or native bash on Linux:
+
+    node test/benchmark.mjs
+
+This manual benchmark is separate from the acceptance gate and has no timing
+thresholds. It discards three warm-up sessions, then reports medians from 20
+fresh server processes as JSON. Each sample measures spawn through the
+`initialize` reply, the server's resident memory immediately after initialization
+(Windows working set or Linux `VmRSS`), and a `pb_check` round trip after compiler
+discovery and one warm check of `test/fixtures/hello.pb`. Docs preload and metrics
+are disabled. Windows memory collection uses `tasklist.exe`; no PowerShell is needed.
+
+`PBMCP_EXE` selects another build. The benchmark explicitly pins
+`src/pbdocs-index.json`, or the file selected by `PUREBASIC_MCP_INDEX`, and records
+its byte size, PureBasic version, and entry counts alongside the server version,
+executable path, OS, CPU, Node version, and sample counts. Compare runs on the same
+machine with the same compiler and index; system load and filesystem caches affect
+the results. Protocol, compiler, or measurement failures exit nonzero.
 
 ## Distribution
 
@@ -282,7 +309,8 @@ then rerun the packaging command.
 After publishing, restart the client's PureBasic MCP connection. Compare the
 server version and source revision from its `pb_version` tool with
 `dist/pbmcp.exe version` (Linux: `dist/pbmcp version`). Rebuilding files does not
-replace an already-running server process.
+replace an already-running server process. Both reports include an `Executable:`
+line to identify which local copy is running.
 
 ## Companion skill
 
@@ -384,6 +412,9 @@ Source builds include the short Git revision prefixed with `g` (for example,
 PureBasic string constants. The `-dirty` suffix includes tracked changes made
 while generating the embedded
 docs index; builds without Git metadata report `unknown`.
+The CLI and `pb_version` also report `Source fingerprint`, a SHA-256 hash of the
+build inputs. Source archives get the same fingerprint check without Git;
+direct compiler builds report `unknown` for this field.
 
 Protocol: MCP over stdio — JSON-RPC 2.0, newline-framed UTF-8,
 `2025-03-26`; the optional HTTP mode speaks stateless Streamable HTTP with
@@ -557,6 +588,7 @@ Set `PUREBASIC_HOME` to the installation to test.
     tools/build-online-index.mjs  docs index + shared reference text from a docs tree
     tools/build-local-index.mjs   matching installed-help index + content cache
     tools/build.mjs       shared native build, private embedded/package index snapshot
+    tools/source-fingerprint.mjs  build-input hash shared by builds and the test target guard
     test/run_tests.mjs     full local acceptance suite; creates isolated JSONL sessions
     test/fixtures/        compiler sources and deterministic docs index
     test/fixtures_html_scan/   HTML parser inputs and JSON goldens

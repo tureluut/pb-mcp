@@ -119,31 +119,32 @@ If OpenConsole() = 0 : End 1 : EndIf
 
 ; --- version / --version / -v (0.3.3) --------------------------------------
 ; The same facts the pb_version tool reports to agents, on stdout for humans
-; and scripts checking WHICH exe is deployed. ASCII-only: PrintN follows the
-; console code page, unlike the UTF-8 WriteLine protocol channel - em-dashes
-; here would mojibake in cmd.exe. Docs-index
+; and scripts checking WHICH exe is deployed. WriteLine keeps non-ASCII
+; executable/install/index paths intact as UTF-8. Docs-index
 ; info costs the one-shot ~200 ms load; the compiler line costs the usual
 ; one-shot /VERSION spawn (~60 ms). Exit 0 even when PB/index are missing -
 ; a version check must not fail just because the environment is broken.
 Procedure RunVersionMode()
-  PrintN(#BinName$ + " " + #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + #PROTOCOL_VERSION$)
+  WriteLine(#BinName$ + " " + #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + #PROTOCOL_VERSION$)
+  WriteLine("Executable: " + ProgramFilename())
+  WriteLine("Source fingerprint: " + #PBMCP_SOURCE$)
   Protected home$ = ConfigPbHome()
   Protected pb$ = ConfigVersion()
   If home$ = "" And pb$ <> "" : home$ = ConfigCompiler() : EndIf
   If home$ = ""
-    PrintN("PureBasic: not found (set PUREBASIC_HOME or install PureBasic)")
+    WriteLine("PureBasic: not found (set PUREBASIC_HOME or install PureBasic)")
   ElseIf pb$ = ""
-    PrintN("PureBasic: version detection failed - " + home$)
+    WriteLine("PureBasic: version detection failed - " + home$)
   Else
-    PrintN("PureBasic " + pb$ + " - " + home$)
+    WriteLine("PureBasic " + pb$ + " - " + home$)
   EndIf
   DocsIndexEnsure()
   If DocsIndexOk()
-    PrintN("Docs index: PB " + DocsIndexPbVersion() + ", built " + DocsIndexGeneratedAt() + ", " + Str(DocsCommandCount()) + " commands, " + Str(DocsReferenceCount()) + " reference pages")
-    PrintN("  " + DocsIndexPath())
+    WriteLine("Docs index: PB " + DocsIndexPbVersion() + ", built " + DocsIndexGeneratedAt() + ", " + Str(DocsCommandCount()) + " commands, " + Str(DocsReferenceCount()) + " reference pages")
+    WriteLine("  " + DocsIndexPath())
   Else
-    PrintN("Docs index: none - " + DocsIndexDetail())
-    PrintN(DocsIndexRecoveryHint())
+    WriteLine("Docs index: none - " + DocsIndexDetail())
+    WriteLine(DocsIndexRecoveryHint())
   EndIf
 EndProcedure
 

@@ -15,6 +15,7 @@ const pages = walk(fixturePages).filter(p => p.endsWith('.html')).sort().map(pat
   const file = relative(fixturePages, path).replaceAll('\\', '/');
   return { path, library: file.split('/')[0], file };
 });
+assert.ok(pages.length > 0, 'scanner fixture pages are missing');
 const manifest = join(scratch, 'manifest Ω.json');
 function batch(entries) {
   writeFileSync(manifest, JSON.stringify(entries));
@@ -29,6 +30,9 @@ assert.equal(records.length, requests.length);
 for (const [i, request] of requests.entries()) {
   const expected = JSON.parse(readFileSync(join(root, 'test', 'fixtures_html_scan', 'goldens', request.file + '.json'), 'utf8'));
   assert.deepEqual(JSON.parse(records[i]), expected, 'batch parser state leaked into ' + request.file);
+  if (request.file === 'Reference/general_rules.html') {
+    assert.equal(JSON.parse(records[i]).returnValue, 'Alias marker fixture content.');
+  }
 }
 const defaultPage = pages.find(page => page.file === 'Window/OpenWindow.html');
 const defaultExpected = JSON.parse(readFileSync(join(root, 'test', 'fixtures_html_scan', 'goldens', defaultPage.file + '.json'), 'utf8'));

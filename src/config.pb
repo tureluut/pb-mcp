@@ -115,9 +115,11 @@ Procedure ConfigInit()
       Protected NewList candidates$()
       Protected env$ = GetEnvironmentVariable("PUREBASIC_HOME")
       Protected lad$ = GetEnvironmentVariable("LOCALAPPDATA")
+      Protected pf86$ = GetEnvironmentVariable("ProgramFiles(x86)")
+      Protected pf$ = GetEnvironmentVariable("ProgramFiles")
       If env$ <> "" : AddElement(candidates$()) : candidates$() = env$ : EndIf
-      AddElement(candidates$()) : candidates$() = "C:\Program Files (x86)\PureBasic"
-      AddElement(candidates$()) : candidates$() = "C:\Program Files\PureBasic"
+      If pf86$ <> "" : AddElement(candidates$()) : candidates$() = pf86$ + "\PureBasic" : EndIf
+      If pf$ <> "" : AddElement(candidates$()) : candidates$() = pf$ + "\PureBasic" : EndIf
       AddElement(candidates$()) : candidates$() = "C:\PureBasic"
       If lad$ <> ""
         AddElement(candidates$())

@@ -4,6 +4,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSyn
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { sourceFingerprint } from '../tools/source-fingerprint.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const win = process.platform === 'win32';
@@ -15,7 +16,7 @@ const bin = join(project, 'bin');
 mkdirSync(bin, { recursive: true });
 mkdirSync(join(project, 'tools'));
 cpSync(join(root, 'src'), join(project, 'src'), { recursive: true });
-for (const file of ['build.mjs', 'lint_encoding.mjs']) {
+for (const file of ['build.mjs', 'source-fingerprint.mjs', 'lint_encoding.mjs']) {
   copyFileSync(join(root, 'tools', file), join(project, 'tools', file));
 }
 const script = join(project, win ? 'build.cmd' : 'build.sh');
@@ -102,6 +103,8 @@ for (const [tag, build, result, revision] of [
   assert.ok(version.stdout.includes('Docs index: PB ' + tag + ','), version.stdout);
   assert.ok(version.stdout.includes('the embedded index'), version.stdout);
   assert.equal(JSON.parse(readFileSync(build.index, 'utf8')).purebasicVersion, tag);
+  const fingerprint = sourceFingerprint(project, JSON.parse(readFileSync(build.index, 'utf8')));
+  assert.ok(version.stdout.includes('Source fingerprint: sha256-' + fingerprint), version.stdout);
 }
 assert.equal(JSON.parse(readFileSync(join(project, 'src', 'pbdocs-index.json'), 'utf8')).purebasicVersion, 'B');
 

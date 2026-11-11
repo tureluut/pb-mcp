@@ -512,6 +512,32 @@ test("http-protocol: raw JSON validation runs before request, notification, and 
   }
 });
 
+test("http-protocol: error responses require an exact integer code and a string message", { concurrency: false }, async (t) => {
+  const server = await startServer(t);
+  const invalid = [null, [], {}, { code: -32603 }, { message: "failure" },
+    { code: "-32603", message: "failure" }, { code: -32603, message: 12 },
+    { code: null, message: "failure" }, { code: true, message: "failure" },
+    { code: 1.5, message: "failure" }];
+  for (const error of invalid) {
+    const response = await post(server.port, { jsonrpc: "2.0", id: 1, error }, {
+      "MCP-Protocol-Version": VERSION,
+    });
+    assert.equal(response.status, 400, JSON.stringify(error));
+    assert.equal(JSON.parse(response.body).error.code, -32600);
+  }
+  for (const code of ["1.0000000000000001", "9007199254740993.5", "1e1000", "9223372036854775808.0",
+    "-32603", "-32603.0", "-3260300e-2", "9223372036854775807", "-9223372036854775808"]) {
+    const body = `{"jsonrpc":"2.0","id":"response","error":{"code":${code},"message":"failure","data":{"detail":"optional"}}}`;
+    const response = await post(server.port, body, {
+      "MCP-Protocol-Version": VERSION, Authorization: `Bearer ${server.tokenB}`,
+    });
+    const valid = ["-32603", "-32603.0", "-3260300e-2", "9223372036854775807", "-9223372036854775808"].includes(code);
+    assert.equal(response.status, valid ? 202 : 400, body);
+    if (valid) assert.equal(response.body, "");
+    else assert.equal(JSON.parse(response.body).error.code, -32600);
+  }
+});
+
 test("http-protocol: Accept quality values decide whether both response types are usable", { concurrency: false }, async (t) => {
   const server = await startServer(t);
   const cases = [

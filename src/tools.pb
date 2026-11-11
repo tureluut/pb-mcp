@@ -338,6 +338,8 @@ EndProcedure
 Procedure ToolVersion(IdValue.i, Args.i)
   DocsIndexEnsure()
   Protected out$ = #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + ActiveProtocolVersion()
+  out$ + Chr(10) + "Executable: " + ProgramFilename()
+  out$ + Chr(10) + "Source fingerprint: " + #PBMCP_SOURCE$
   Protected home$ = ConfigPbHome()
   Protected pb$ = ConfigVersion()
   If home$ = "" And pb$ <> "" : home$ = ConfigCompiler() : EndIf
@@ -424,7 +426,7 @@ Procedure ToolList(IdValue.i)
 
   ; 5. pb_version - PB-only (added in 0.3.0, after the four core tools)
   schema = AddTool(tools, "pb_version", "Server and PureBasic versions",
-    "Report the server version, MCP protocol version, detected PureBasic compiler version and install path, " +
+    "Report the server version and executable path, MCP protocol version, detected PureBasic compiler version and install path, " +
     "and the docs-index version (which PureBasic help the docs tools answer from). Takes no arguments.",
     #True, -1, -1)
   FinishSchema(schema)

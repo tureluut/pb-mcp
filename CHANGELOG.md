@@ -4,6 +4,11 @@
 
 ### Added
 
+- Executable paths in `pb_version` and the UTF-8 version CLI, with local
+  regressions identifying selected and relocated Unicode server binaries.
+- A manual local benchmark (`node test/benchmark.mjs`) for handshake latency,
+  memory after initialization, and warm compiler checks, with environment and
+  sample details. Performance measurements do not gate acceptance tests.
 - Local regressions for locked normal/fallback staged executables and compiler
   discovery without `HOME`. Documented the required local Caddy gateway check
   and post-build verification of the connected MCP server's source revision.
@@ -68,6 +73,19 @@
 
 ### Changed
 
+- HTTP credential setup generates the token and verifier in one Node process,
+  keeping the plaintext token out of process arguments; a local regression
+  executes the documented recipe.
+- Windows runtime compiler discovery honors `ProgramFiles(x86)` and
+  `ProgramFiles`, matching the build scripts on relocated installations.
+- HTTP client error responses require a string message and an exact signed
+  64-bit integer code, including decimal/exponent validation without rounding.
+- Source builds report a SHA-256 fingerprint of their PureBasic sources,
+  embedded documentation, and shared build helper. The default acceptance
+  target rejects stale uncommitted build inputs as well as commit mismatches;
+  explicit `PBMCP_EXE` overrides remain exempt.
+- Scanner golden comparisons have one owner in `test/index.mjs`; the acceptance
+  runner retains its scalar UTF-8 byte canaries without rescanning every fixture.
 - Project staging excludes VCS metadata files as well as directories, including
   Git worktree `.git` pointer files; local regressions cover both compiler tools.
 - Standalone acceptance tests fail before testing a default executable with a

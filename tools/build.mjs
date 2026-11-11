@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildLocalIndex } from './build-local-index.mjs';
+import { sourceFingerprint } from './source-fingerprint.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const [compiler, source, output] = process.argv.slice(2);
@@ -29,7 +30,7 @@ try {
 
   const args = win ? ['/THREAD', '/CONSOLE', source, '/EXE', output]
     : ['--thread', '--console', source, '--output', output];
-  for (const constant of [`PBMCP_INDEX$=${snapshot}`, `PBMCP_REVISION$=${revision}`]) {
+  for (const constant of [`PBMCP_INDEX$=${snapshot}`, `PBMCP_REVISION$=${revision}`, `PBMCP_SOURCE$=sha256-${sourceFingerprint(root, index)}`]) {
     args.push(win ? '/CONSTANT' : '--constant', constant);
   }
   console.log(`build: compiling "${source}"`);

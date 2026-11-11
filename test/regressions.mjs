@@ -28,6 +28,17 @@ function rpc(binary, messages, overrides = {}, cwd = root) {
 }
 const text = response => response?.result?.content?.[0]?.text || '';
 
+// Version paths describe the launched copy and retain Unicode in both channels.
+const relocated = join(scratch, 'version Grüße 🚀', 'server copy' + suffix);
+mkdirSync(dirname(relocated));
+copyFileSync(exe, relocated);
+const relocatedTool = text(rpc(relocated, [call(1, 'pb_version', {})])[0]);
+const relocatedCli = spawnSync(relocated, ['version'], { env, encoding: 'utf8', timeout: 20000, windowsHide: true });
+verify(relocatedCli.status === 0, relocatedCli.stderr || String(relocatedCli.error));
+for (const report of [relocatedTool, relocatedCli.stdout]) {
+  verify(report.includes('Executable: ' + relocated), 'version lost its relocated Unicode path: ' + report);
+}
+
 const validEntry = { name: 'Valid', library: 'fixture', syntax: ['Valid()'], parameters: [], os: [], seeAlso: [] };
 const badIndex = join(scratch, 'malformed-index.json');
 for (const entry of [null, 3, [], {}, { name: 42 }, { name: '' },

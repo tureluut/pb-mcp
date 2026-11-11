@@ -1,7 +1,13 @@
 import { spawnSync } from 'node:child_process';
+import { sourceFingerprint } from '../tools/source-fingerprint.mjs';
 
 export function assertCurrentTarget(version, root, explicitExecutable) {
   if (explicitExecutable) return;
+  const rebuild = process.platform === 'win32' ? './build.cmd test' : 'bash build.sh test';
+  const fingerprint = version.match(/^Source fingerprint: sha256-([0-9a-f]{64})\r?$/m)?.[1];
+  if (fingerprint && fingerprint !== sourceFingerprint(root)) {
+    throw new Error(`default executable source fingerprint differs from the current build inputs (including uncommitted changes). Run ${rebuild} to rebuild and test the current source.`);
+  }
   const revision = version.match(/\brevision g([0-9a-f]+)(?:-dirty)?\)/i)?.[1];
   if (!revision) return;
   const git = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], {
@@ -9,7 +15,9 @@ export function assertCurrentTarget(version, root, explicitExecutable) {
   });
   if (git.error || git.status !== 0) return;
   const head = git.stdout.trim();
-  if (head.startsWith(revision)) return;
-  const rebuild = process.platform === 'win32' ? './build.cmd test' : 'bash build.sh test';
+  if (head.startsWith(revision)) {
+    if (!fingerprint) throw new Error(`default executable has no source fingerprint. Run ${rebuild} to rebuild and test the current source.`);
+    return;
+  }
   throw new Error(`default executable was built from g${revision}, but checkout HEAD is g${head.slice(0, 7)}. Run ${rebuild} to rebuild and test the current source.`);
 }

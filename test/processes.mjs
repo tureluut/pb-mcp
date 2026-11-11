@@ -249,9 +249,9 @@ for (const mode of ['program', 'version']) {
 // Exercise both real reporters with the state produced by PATH-only discovery.
 const reportSource = join(scratch, 'path-report.pb');
 const reporter = join(scratch, win ? 'path-report.exe' : 'path-report');
-let main = readFileSync(join(root, 'src/main.pb'), 'utf8').replace(/XIncludeFile "([^"]+)"/g,
+const mainSource = readFileSync(join(root, 'src/main.pb'), 'utf8').replace(/XIncludeFile "([^"]+)"/g,
   (_, file) => `XIncludeFile "${join(root, 'src', file)}"`);
-main = main.replace('Define arg$ = ProgramParameter(0)',
+const main = mainSource.replace('Define arg$ = ProgramParameter(0)',
   'gConfigReady = #True\ngPbHome$ = ""\ngCompilerPath$ = "pbcompiler"\ngPbVersion$ = "6.41"\nDefine arg$ = ProgramParameter(0)');
 writeFileSync(reportSource, main);
 compile(reportSource, reporter);
@@ -263,6 +263,39 @@ assert.match(call(reporter, 'pb_version', {}).result.content[0].text, /PureBasic
 const fakeHome = join(scratch, 'fake-home');
 const fakeCompiler = join(fakeHome, win ? 'Compilers/pbcompiler.exe' : 'compilers/pbcompiler');
 mkdirSync(dirname(fakeCompiler), { recursive: true });
+if (win) {
+  const reporterSource = join(scratch, 'discovery-reporter.pb');
+  writeFileSync(reporterSource, '\uFEFFEnableExplicit\nIf OpenConsole()\n  PrintN("PureBasic 6.41")\n  CloseConsole()\nEndIf\n');
+  const x86Home = join(scratch, 'program-files-x86', 'PureBasic');
+  const programHome = join(scratch, 'program-files', 'PureBasic');
+  for (const homePath of [x86Home, programHome, fakeHome]) {
+    const path = join(homePath, 'Compilers', 'pbcompiler.exe');
+    mkdirSync(dirname(path), { recursive: true });
+    compile(reporterSource, path);
+  }
+  // Windows restores ProgramFiles when starting a process; override it inside the probe.
+  const discoverySource = join(scratch, 'discovery.pb');
+  const discovery = join(scratch, 'discovery.exe');
+  writeFileSync(discoverySource, mainSource.replace('Define arg$ = ProgramParameter(0)',
+    'SetEnvironmentVariable("ProgramFiles", GetEnvironmentVariable("PBMCP_TEST_PROGRAMFILES"))\n' +
+    'SetEnvironmentVariable("ProgramFiles(x86)", GetEnvironmentVariable("PBMCP_TEST_PROGRAMFILES_X86"))\n' +
+    'Define arg$ = ProgramParameter(0)'));
+  compile(discoverySource, discovery);
+  const discoveryEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
+    !/^(PUREBASIC_HOME|LOCALAPPDATA|ProgramFiles(?:\(x86\))?)$/i.test(key)));
+  const discover = extra => spawnSync(discovery, ['version'], { env: { ...discoveryEnv,
+    LOCALAPPDATA: join(scratch, 'no-local-install'), PBMCP_TEST_PROGRAMFILES: '', PBMCP_TEST_PROGRAMFILES_X86: '', ...extra },
+    encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const programFilesOrder = discover({ PBMCP_TEST_PROGRAMFILES_X86: dirname(x86Home), PBMCP_TEST_PROGRAMFILES: dirname(programHome) });
+  assert.equal(programFilesOrder.status, 0, programFilesOrder.stderr);
+  assert.ok(programFilesOrder.stdout.includes(x86Home), programFilesOrder.stdout);
+  const programFilesOnly = discover({ PBMCP_TEST_PROGRAMFILES: dirname(programHome) });
+  assert.equal(programFilesOnly.status, 0, programFilesOnly.stderr);
+  assert.ok(programFilesOnly.stdout.includes(programHome), programFilesOnly.stdout);
+  const explicitHome = discover({ PUREBASIC_HOME: fakeHome, PBMCP_TEST_PROGRAMFILES_X86: dirname(x86Home), PBMCP_TEST_PROGRAMFILES: dirname(programHome) });
+  assert.equal(explicitHome.status, 0, explicitHome.stderr);
+  assert.ok(explicitHome.stdout.includes(fakeHome), explicitHome.stdout);
+}
 const fragment = join(scratch, 'version-fragment.pb');
 writeFileSync(fragment, '\uFEFFEnableExplicit\nIf OpenConsole()\n  Print("PureBasic 6.41")\n  Delay(22000)\n  CloseConsole()\nEndIf\n');
 compile(fragment, fakeCompiler);

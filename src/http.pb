@@ -477,7 +477,7 @@ Procedure.i HttpParseHeaders(*c.HttpConnectionT)
   ProcedureReturn 1
 EndProcedure
 
-Procedure.i HttpValidJsonRpc(JSON.i, *isNotification.Integer, *isResponse.Integer, *isInitialize.Integer, NumericId$)
+Procedure.i HttpValidJsonRpc(JSON.i, *isNotification.Integer, *isResponse.Integer, *isInitialize.Integer, NumericId$, NumericCode$)
   Protected root.i = JSONValue(JSON)
   If JSONType(root) <> #PB_JSON_Object : ProcedureReturn #False : EndIf
   Protected rpc.i = GetJSONMember(root, "jsonrpc")
@@ -497,7 +497,14 @@ Procedure.i HttpValidJsonRpc(JSON.i, *isNotification.Integer, *isResponse.Intege
     Protected result.i = GetJSONMember(root, "result")
     Protected err.i = GetJSONMember(root, "error")
     If (result = 0 And err = 0) Or (result <> 0 And err <> 0) : ProcedureReturn #False : EndIf
-    If err And JSONType(err) <> #PB_JSON_Object : ProcedureReturn #False : EndIf
+    If err
+      If JSONType(err) <> #PB_JSON_Object : ProcedureReturn #False : EndIf
+      Protected errorCode.i = GetJSONMember(err, "code"), errorMessage.i = GetJSONMember(err, "message")
+      If errorCode = 0 Or JSONType(errorCode) <> #PB_JSON_Number Or errorMessage = 0 Or JSONType(errorMessage) <> #PB_JSON_String
+        ProcedureReturn #False
+      EndIf
+      If Not JsonIdInteger(NumericCode$, @number) : ProcedureReturn #False : EndIf
+    EndIf
     *isResponse\i = #True
     ProcedureReturn #True
   EndIf
@@ -541,7 +548,7 @@ Procedure HttpProcessBody(Client.i, *body, BodyLength.i, VersionHeader$, Version
     ProcedureReturn
   EndIf
   Protected notify.Integer, response.Integer, initialize.Integer
-  If Not HttpValidJsonRpc(json, @notify, @response, @initialize, numericIds("0"))
+  If Not HttpValidJsonRpc(json, @notify, @response, @initialize, numericIds("0"), numericIds("errorCode0"))
     FreeJSON(json)
     HttpSendResponse(Client, 400, "application/json", HttpJsonError(-32600, "Invalid Request"))
     HttpAuditEvent(ClientIndex, "POST", "", 400, "denied", ElapsedMilliseconds() - StartedAt)

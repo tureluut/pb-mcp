@@ -22,6 +22,8 @@ or ask the agent to call its `pb_version` tool once connected.
 Source builds also report their Git revision. The `-dirty` suffix includes
 tracked changes made while generating the embedded docs index; `unknown` means
 the build had no Git metadata.
+The CLI and `pb_version` also report a SHA-256 source fingerprint. Source builds
+include it even without Git; direct compiler builds report `unknown`.
 
 ## 1. Requirements
 
@@ -80,26 +82,20 @@ native MCP clients that can attach a bearer `Authorization` header; it is not
 full MCP OAuth authorization/discovery, and browser clients/CORS are not
 supported.
 
-The backend listens only on IPv4 loopback (default port 6817). Create a 32-byte
-random token and its SHA-256 verifier using Node's built-in crypto. Run this
-in PowerShell or bash; copy the token once into the client's secret store and
-keep it out of command history, logs, tickets and process arguments:
+The backend listens only on IPv4 loopback (default port 6817). Generate the
+32-byte token and its SHA-256 verifier in one Node process, using the same
+command in PowerShell, cmd.exe, or bash:
 
-```powershell
-$token = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
-$hash = node -e "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1], 'ascii').digest('hex'))" $token
-# Write the verifier JSON with $hash; provision $token only to the client secret store.
+```text
+node -e "const c=require('node:crypto'),t=c.randomBytes(32).toString('hex');console.log('Client token (copy to the client secret store): '+t);console.log('Verifier JSON (save as auth.json):');console.log(JSON.stringify({clients:[{id:'workstation',tokenSha256:c.createHash('sha256').update(t,'ascii').digest('hex')}]}))"
 ```
 
-```bash
-token=$(node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")
-hash=$(node -e "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1], 'ascii').digest('hex'))" "$token")
-# Write the verifier JSON with $hash; provision $token only to the client secret store.
-unset token
-```
-
-The token is 64 lowercase hex characters. The file contains only its SHA-256
-of the token's ASCII representation, never the plaintext:
+The command prints the 64-character lowercase token once, followed by verifier
+JSON containing only the SHA-256 of the token's ASCII representation. Copy the
+token directly to the client's secret store and save only the JSON line to
+`auth.json`. The token is generated inside Node, so it does not pass through
+shell variables or command arguments. Treat terminal output and any screen or
+session capture as sensitive while provisioning it.
 
 ```json
 {"clients":[{"id":"workstation","tokenSha256":"<64 lowercase hex characters>"}]}
@@ -314,7 +310,8 @@ rebuild with `build.cmd` / `bash build.sh`, or regenerate the bundle with
 Compare the connected `pb_version` server version and source revision with
 `dist/pbmcp.exe version` (Linux: `dist/pbmcp version`) to confirm the client is
 running the rebuilt server. An existing process keeps its old version until
-the MCP connection is restarted.
+the MCP connection is restarted. Check the `Executable:` line in either report
+to identify the running copy when several installations exist.
 
 To deliberately use a different PureBasic help version, drop its
 `index-<version>.json` next to the binary or set `PUREBASIC_MCP_INDEX`. The

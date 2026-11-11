@@ -31,6 +31,9 @@ EndProcedure
 CompilerIf Not Defined(PBMCP_REVISION$, #PB_Constant)
   #PBMCP_REVISION$ = "unknown"
 CompilerEndIf
+CompilerIf Not Defined(PBMCP_SOURCE$, #PB_Constant)
+  #PBMCP_SOURCE$ = "unknown"
+CompilerEndIf
 
 ; Build scripts inject the revision; direct/compiler-only builds stay usable.
 Procedure.s ServerVersionFull()
@@ -204,6 +207,7 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
   Protected i.i = 1, length.i = Len(Text$), c.i, start.i, real.i, limit$
   Protected depth.i, requestDepth.i, request.i, idStart.i, key$, keyPos.i
   Protected paramsStart.i, paramsDepth.i, cancelStart.i, keyJson.i, code.i, low.i
+  Protected errorStart.i, errorDepth.i, codeStart.i
   *integerOverflow\i = #False
   While i <= length
     c = PeekU(@Text$ + (i - 1) * SizeOf(Character))
@@ -231,7 +235,7 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
           Break
         EndIf
       Wend
-      If depth = requestDepth Or (paramsDepth > 0 And depth = paramsDepth)
+      If depth = requestDepth Or (paramsDepth > 0 And depth = paramsDepth) Or (errorDepth > 0 And depth = errorDepth)
         key$ = Mid(Text$, start + 1, i - start - 2)
         If FindString(key$, "\")
           keyJson = ParseJSON(#PB_Any, Mid(Text$, start, i - start))
@@ -240,7 +244,7 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
             FreeJSON(keyJson)
           EndIf
         EndIf
-        If (depth = requestDepth And (key$ = "id" Or key$ = "params")) Or (depth = paramsDepth And key$ = "requestId")
+        If (depth = requestDepth And (key$ = "id" Or key$ = "params" Or key$ = "error")) Or (depth = paramsDepth And key$ = "requestId") Or (depth = errorDepth And key$ = "code")
           keyPos = i
           While keyPos <= length And FindString(" " + Chr(9) + Chr(10) + Chr(13), Mid(Text$, keyPos, 1))
             keyPos + 1
@@ -256,6 +260,12 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
             ElseIf depth = requestDepth And key$ = "params"
               paramsStart = keyPos : paramsDepth = 0 : cancelStart = 0
               DeleteMapElement(NumericIds(), "cancel" + Str(request))
+            ElseIf depth = requestDepth And key$ = "error"
+              errorStart = keyPos : errorDepth = 0 : codeStart = 0
+              DeleteMapElement(NumericIds(), "errorCode" + Str(request))
+            ElseIf depth = errorDepth And key$ = "code"
+              codeStart = keyPos
+              DeleteMapElement(NumericIds(), "errorCode" + Str(request))
             Else
               cancelStart = keyPos
               DeleteMapElement(NumericIds(), "cancel" + Str(request))
@@ -287,14 +297,19 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
       If cancelStart = start Or (cancelStart = start - 1 And limit$ = "9223372036854775808")
         NumericIds("cancel" + Str(request)) = Mid(Text$, cancelStart, i - cancelStart)
       EndIf
+      If codeStart = start Or (codeStart = start - 1 And limit$ = "9223372036854775808")
+        NumericIds("errorCode" + Str(request)) = Mid(Text$, codeStart, i - codeStart)
+      EndIf
     Else
       If c = 123 Or c = 91
         If depth = 0 : requestDepth = 1 + Bool(c = 91) : EndIf
         depth + 1
         If i = paramsStart And c = 123 : paramsDepth = depth : EndIf
+        If i = errorStart And c = 123 : errorDepth = depth : EndIf
         If depth > #MAX_JSON_DEPTH : ProcedureReturn "JSON nesting exceeds " + Str(#MAX_JSON_DEPTH) + " levels" : EndIf
       ElseIf c = 125 Or c = 93
         If depth = paramsDepth : paramsDepth = 0 : EndIf
+        If depth = errorDepth : errorDepth = 0 : EndIf
         depth - 1
       ElseIf c = 44 And depth = 1 And requestDepth = 2
         request + 1

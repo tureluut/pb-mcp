@@ -116,6 +116,7 @@ try {
     mkdirSync(join(fixture, 'output with spaces'), { recursive: true });
     copyFileSync(join(root, 'build.cmd'), join(fixture, 'build.cmd'));
     copyFileSync(join(root, 'tools', 'build.mjs'), join(fixture, 'tools', 'build.mjs'));
+    copyFileSync(join(root, 'tools', 'source-fingerprint.mjs'), join(fixture, 'tools', 'source-fingerprint.mjs'));
     writeFileSync(join(fixture, 'src', 'main.pb'), '\uFEFFEnableExplicit\n');
     writeFileSync(join(fixture, 'tools', 'lint_encoding.mjs'),
       'if (process.env.FAKE_LINT_FAIL === "1") process.exit(8);\n');
@@ -172,7 +173,9 @@ try {
       assert.equal(existsSync(args[6].slice('PBMCP_INDEX$='.length)), false, 'private index snapshot leaked');
       assert.equal(args[7], '/CONSTANT');
       assert.match(args[8], /^PBMCP_REVISION\$=(?:g[0-9a-f]+(?:-dirty)?|unknown)$/i);
-      assert.equal(args.length, 9);
+      assert.equal(args[9], '/CONSTANT');
+      assert.match(args[10], /^PBMCP_SOURCE\$=sha256-[0-9a-f]{64}$/);
+      assert.equal(args.length, 11);
     };
 
     clearLog();

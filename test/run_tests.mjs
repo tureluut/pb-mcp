@@ -21,7 +21,7 @@
 //   [8] missing-index UX, live on scratch dirs only: [A] missing env file,
 //       [B] invalid JSON, [C] explicit empty index (0 commands), [D]
 //       no-index server stays fully alive
-//   [9] native HTML scanner: test/fixtures_html_scan/pages vs goldens
+//   [9] scalar scanner UTF-8 canaries (goldens and batch parity: index.mjs)
 //   [10] companion skill integrity: SKILL.md frontmatter + routing, the
 //        best-practices reference structure (BP01-BP30, nine topics), and
 //        local markdown link resolution
@@ -31,7 +31,7 @@
 // while a live server runs on it.
 // ---------------------------------------------------------------------------
 import { spawnSync, spawn, execFileSync } from "node:child_process";
-import { copyFileSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dribble } from "./dribble.mjs";
@@ -143,8 +143,8 @@ console.log("[0] test target and determinism pin");
 console.log(`     executable: ${exe}`);
 const targetVersion = execFileSync(exe, ["version"], {
   cwd: root, env: pinEnv(), encoding: "utf8", timeout: 20000, windowsHide: true,
-}).split(/\r?\n/, 1)[0];
-console.log("     " + targetVersion);
+}).trimEnd();
+console.log("     " + targetVersion.replace(/\r?\n/g, "\n     "));
 assertCurrentTarget(targetVersion, root, process.env.PBMCP_EXE);
 check("docs test index resolved (spawns pinned to it)", !!pinnedIndex, "build the docs index or set PUREBASIC_MCP_INDEX");
 if (pinnedIndex) console.log(`     pinned: ${pinnedIndex}`);
@@ -334,6 +334,9 @@ console.log("\n[2] protocol + pb_version");
   check("pb_version: isError false", v.byId.get(2)?.result?.isError === false, vt);
   check("pb_version: line 1 = server name + serverInfo version + protocol",
     vt.startsWith(`purebasic-mcp-pb ${sv}, MCP protocol 2025-03-26`), vt.split("\n")[0]);
+  const toolExecutable = /^Executable: ([^\r\n]+)$/m.exec(vt)?.[1];
+  check("pb_version: executable identifies the selected binary",
+    !!toolExecutable && realpathSync(toolExecutable) === realpathSync(exe), vt);
   check("pb_version: PureBasic line (detected version + install path, or not-found/failure hint)",
     /^PureBasic (\d+\.\d+ .+|: not found|: version detection failed)/m.test(vt), vt);
   check("pb_version: docs-index line (index PB version + counts + path, or none hint)",
@@ -344,6 +347,9 @@ console.log("\n[2] protocol + pb_version");
   check("version CLI: exit 0, silent stderr", cli.status === 0 && cli.stderr === "", `status=${cli.status} stderr=${cli.stderr.slice(0, 120)}`);
   check("version CLI: server line carries the same version as serverInfo",
     cli.stdout.startsWith(`pbmcp${exeSuffix} purebasic-mcp-pb `) && cli.stdout.includes(sv + ", MCP protocol 2025-03-26"), cli.stdout.split("\n")[0]);
+  const cliExecutable = /^Executable: ([^\r\n]+)$/m.exec(cli.stdout)?.[1];
+  check("version CLI: executable identifies the selected binary",
+    !!cliExecutable && realpathSync(cliExecutable) === realpathSync(exe), cli.stdout);
   check("version CLI: --version and -v aliases answer identically (first line)",
     spawnSync(exe, ["--version"], { encoding: "utf8", timeout: 30000, env: cliEnv, cwd: root }).stdout.split("\n")[0] === cli.stdout.split("\n")[0] &&
     spawnSync(exe, ["-v"], { encoding: "utf8", timeout: 30000, env: cliEnv, cwd: root }).stdout.split("\n")[0] === cli.stdout.split("\n")[0]);
@@ -817,32 +823,16 @@ console.log("\n[8] missing-index UX (live, scratch dirs only)");
 }
 
 // ===========================================================================
-console.log("\n[9] native scanner: fixtures vs goldens");
+console.log("\n[9] scalar scanner: UTF-8 byte canaries");
 // ===========================================================================
 {
   const pages = join(testDir, "fixtures_html_scan", "pages");
-  const goldens = join(testDir, "fixtures_html_scan", "goldens");
-  const walk = (dir) => readdirSync(dir, { withFileTypes: true })
-    .flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)])
-    .filter((p) => p.toLowerCase().endsWith(".html")).sort();
-  let scanned = 0;
-  for (const file of walk(pages)) {
-    const rel = relative(pages, file).replaceAll("\\", "/");
+  for (const rel of ["Cipher/Base64DecoderBuffer.html", "Window/WindowEvent.html"]) {
     const [library] = rel.split("/");
-    const actualBuffer = execFileSync(exe, ["scan", file, library, rel], { cwd: root, maxBuffer: 8 * 1024 * 1024, env: pinEnv() });
-    const actual = JSON.parse(actualBuffer.toString("utf8"));
-    const expected = JSON.parse(readFileSync(join(goldens, rel + ".json"), "utf8"));
-    check(`scan golden: ${rel}`, deepEqual(actual, expected), JSON.stringify(actual).slice(0, 200));
-    if (rel === "Cipher/Base64DecoderBuffer.html") check("U+FFFD emitted as EF BF BD",
-      actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])));
-    if (rel === "Window/WindowEvent.html") check("negative canary: no U+FFFD leak",
-      !actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])));
-    if (rel === "Reference/general_rules.html") check("synthetic return-values alias marker parsed",
-      actual.returnValue === "Alias marker fixture content.");
-    scanned++;
+    const actualBuffer = execFileSync(exe, ["scan", join(pages, rel), library, rel], { cwd: root, maxBuffer: 8 * 1024 * 1024, env: pinEnv() });
+    check(`UTF-8 canary: ${rel}`,
+      actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])) === rel.startsWith("Cipher/"));
   }
-  check("scanner fixtures all exercised", scanned > 0, `scanned ${scanned}`);
-  console.log(`     ${scanned} fixture pages compared against goldens`);
 }
 
 // ===========================================================================
@@ -914,7 +904,7 @@ try {
 }
 
 console.log("\n[12] compiler workflow, stdio lifecycle, and crawler regressions");
-for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "target_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
+for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "credentials.mjs", "target_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
   try {
     console.log(execFileSync(process.execPath, [join(testDir, test)], {
       cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 60000, windowsHide: true,
