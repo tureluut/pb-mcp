@@ -118,6 +118,10 @@
 
 ### Fixed
 
+- Windows workspace cleanup removes runtime-created junctions/reparse points
+  without traversing their external targets, with success and timeout regressions.
+- Standalone acceptance tests warn when the default executable's build commit
+  differs from checkout `HEAD`; explicit `PBMCP_EXE` targets remain supported.
 - `pb_run` no longer attempts to execute a copied executable when removing a
   stale staged output fails. Reused run results also clear old staging errors.
 - Linux build discovery continues through the system locations and `PATH` when

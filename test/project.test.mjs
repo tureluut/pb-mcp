@@ -422,3 +422,43 @@ test("project-runtime: successful and timed-out runs both clean their staged tre
     assertNoOwnedTemps(before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("project-runtime: cleanup removes runtime junctions without deleting their external targets", {
+  concurrency: false, skip: process.platform !== "win32",
+}, () => {
+  const root = scratch("pb-runtime-junction-");
+  try {
+    const target = join(root, "external target");
+    const sentinel = put(target, "nested/sentinel.txt", "keep external data");
+    const project = join(root, "project");
+    for (const timedOut of [false, true]) {
+      const file = put(project, "main.pb", [
+        "EnableExplicit",
+        "If OpenConsole() = 0 : End 1 : EndIf",
+        'CreateDirectory("generated")',
+        'Define child.i = RunProgram(GetEnvironmentVariable("ComSpec"), "/d /c mklink /J generated\\link " + Chr(34) + "' + target + '" + Chr(34), GetCurrentDirectory(), #PB_Program_Open | #PB_Program_Hide)',
+        "If child = 0 : End 2 : EndIf",
+        "WaitProgram(child)",
+        "Define code.i = ProgramExitCode(child)",
+        "CloseProgram(child)",
+        "If code <> 0 : End 3 : EndIf",
+        'Define localFile.i = CreateFile(#PB_Any, "generated\\readonly.txt")',
+        "If localFile = 0 : End 4 : EndIf",
+        "CloseFile(localFile)",
+        'If Not SetFileAttributes("generated\\readonly.txt", #PB_FileSystem_ReadOnly) : End 5 : EndIf',
+        'If Not SetFileAttributes("generated", #PB_FileSystem_ReadOnly) : End 6 : EndIf',
+        'PrintN("junction ready")',
+        ...(timedOut ? ["Repeat", "  Delay(10)", "ForEver"] : ["CloseConsole()", "End"]),
+        "",
+      ].join("\n"));
+      const before = tempDirs();
+      const result = run(file, { timeoutMs: 1000 }, 30000);
+      assert.equal(isToolError(result), timedOut, resultText(result));
+      assert.match(resultText(result), /junction ready/);
+      if (timedOut) assert.match(resultText(result), /TIMEOUT/);
+      assert.equal(readFileSync(sentinel, "utf8"), "keep external data");
+      assertNoOwnedTemps(before);
+      assert.equal(result.stderr, "");
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

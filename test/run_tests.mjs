@@ -36,6 +36,7 @@ import { basename, join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dribble } from "./dribble.mjs";
 import { makeScratch } from "./scratch.mjs";
+import { staleTargetWarning } from "./target.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 // Platform-aware exe name (port Phase 4): pbmcp.exe on Windows, pbmcp on
@@ -140,9 +141,12 @@ const text = (m) => m?.result?.content?.[0]?.text ?? "";
 console.log("[0] test target and determinism pin");
 // ===========================================================================
 console.log(`     executable: ${exe}`);
-console.log("     " + execFileSync(exe, ["version"], {
+const targetVersion = execFileSync(exe, ["version"], {
   cwd: root, env: pinEnv(), encoding: "utf8", timeout: 20000, windowsHide: true,
-}).split(/\r?\n/, 1)[0]);
+}).split(/\r?\n/, 1)[0];
+console.log("     " + targetVersion);
+const targetWarning = staleTargetWarning(targetVersion, root, process.env.PBMCP_EXE);
+if (targetWarning) console.warn(targetWarning);
 check("docs test index resolved (spawns pinned to it)", !!pinnedIndex, "build the docs index or set PUREBASIC_MCP_INDEX");
 if (pinnedIndex) console.log(`     pinned: ${pinnedIndex}`);
 
@@ -911,7 +915,7 @@ try {
 }
 
 console.log("\n[12] compiler workflow, stdio lifecycle, and crawler regressions");
-for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
+for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "target_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
   try {
     console.log(execFileSync(process.execPath, [join(testDir, test)], {
       cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 60000, windowsHide: true,

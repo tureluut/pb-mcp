@@ -1162,6 +1162,40 @@ Procedure MakeTempCopy(SourceFile$, ProjectRoot$, *t.TempCopyT)
   *t\ok = #True
 EndProcedure
 
+CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+; Runtime-created reparse points must be removed without visiting their targets.
+Procedure.i RemoveTempTree(Path$)
+  Protected attributes.i = GetFileAttributes_(@Path$), error.i
+  If attributes = -1 Or (attributes & $FFFFFFFF) = $FFFFFFFF
+    error = GetLastError_()
+    ProcedureReturn Bool(error = #ERROR_FILE_NOT_FOUND Or error = #ERROR_PATH_NOT_FOUND)
+  EndIf
+  If attributes & #PROJECT_FILE_ATTRIBUTE_REPARSE_POINT
+    If attributes & #PROJECT_FILE_ATTRIBUTE_DIRECTORY
+      ProcedureReturn RemoveDirectory_(@Path$)
+    EndIf
+    ProcedureReturn DeleteFile_(@Path$)
+  EndIf
+  If Not (attributes & #PROJECT_FILE_ATTRIBUTE_DIRECTORY)
+    ProcedureReturn DeleteFile(Path$, #PB_FileSystem_Force)
+  EndIf
+
+  Protected directory.i = ExamineDirectory(#PB_Any, Path$, ""), ok.i = #True, name$
+  If directory = 0 : ProcedureReturn #False : EndIf
+  While NextDirectoryEntry(directory)
+    name$ = DirectoryEntryName(directory)
+    If name$ = "." Or name$ = ".." : Continue : EndIf
+    If Not RemoveTempTree(PathJoin(Path$, name$)) : ok = #False : EndIf
+  Wend
+  FinishDirectory(directory)
+  If Not ok : ProcedureReturn #False : EndIf
+  If attributes & #FILE_ATTRIBUTE_READONLY
+    If Not SetFileAttributes_(@Path$, attributes & ~#FILE_ATTRIBUTE_READONLY) : ProcedureReturn #False : EndIf
+  EndIf
+  ProcedureReturn RemoveDirectory_(@Path$)
+EndProcedure
+CompilerEndIf
+
 ; cleanupTemp: best-effort recursive delete; AV scanners hold fresh exes for
 ; a few hundred ms, hence the bounded backoff. Only callers holding the
 ; recorded owned workspace path may invoke this.
@@ -1175,9 +1209,13 @@ Procedure CleanupTempDir(Dir$)
     Else : delay = 500
     EndIf
     If delay > 0 : Delay(delay) : EndIf
-    If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force) Or FileSize(Dir$) = -1
-      ProcedureReturn
-    EndIf
+    CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+      If RemoveTempTree(Dir$) : ProcedureReturn : EndIf
+    CompilerElse
+      If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force) Or FileSize(Dir$) = -1
+        ProcedureReturn
+      EndIf
+    CompilerEndIf
   Next
   ConsoleError("pbmcp: could not remove temporary workspace: " + Dir$)
 EndProcedure

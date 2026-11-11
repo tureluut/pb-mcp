@@ -135,8 +135,10 @@ interpretation; the root only selects what gets staged:
   Files the program writes are ephemeral: they live in the workspace and are
   deleted with it. Cleanup retries briefly; if a file lock prevents deletion,
   the retained workspace path is reported on stderr without changing the tool
-  result. Nothing is copied back — migrate outputs explicitly if
-  you relied on the old write-into-the-source-tree behavior.
+  result. Windows cleanup removes runtime-created junctions/reparse points
+  without following them into external directories. Nothing is copied back —
+  migrate outputs explicitly if you relied on the old write-into-the-source-tree
+  behavior.
 - **External dependencies** — anything outside the root (SDK DLLs, data on
   another drive) must be moved/vendored inside the root or encompassed by a
   larger explicit root. Staging is not a sandbox: absolute paths still reach
@@ -210,6 +212,9 @@ Standalone server tests use the root executable unless `PBMCP_EXE` selects
 another build. Check that override before testing so it points at the new binary.
 The full suite prints the selected executable and its version, including the
 source revision, before running checks.
+When using the default executable, it warns if that binary's commit differs
+from the checkout's `HEAD`. Explicit `PBMCP_EXE` targets are exempt; this warning
+does not detect uncommitted source changes within the same commit.
 The full suite includes 1,200 startup/shutdown sessions and deliberate timeout
 tests; run it at the acceptance gate below rather than after every small edit.
 
