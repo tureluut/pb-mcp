@@ -24,9 +24,9 @@ if [ -n "${PUREBASIC_HOME:-}" ] && [ -x "${PUREBASIC_HOME%/}/compilers/pbcompile
   PBC="${PUREBASIC_HOME%/}/compilers/pbcompiler"
 fi
 if [ -z "$PBC" ]; then
-  for pb_home in "$HOME/purebasic" /opt/purebasic /usr/local/purebasic; do
-    if [ -x "$pb_home/compilers/pbcompiler" ]; then
-      PBC="$pb_home/compilers/pbcompiler"
+  for pb_base in "${HOME:-}" /opt /usr/local; do
+    if [ -n "$pb_base" ] && [ -x "$pb_base/purebasic/compilers/pbcompiler" ]; then
+      PBC="$pb_base/purebasic/compilers/pbcompiler"
       break
     fi
   done

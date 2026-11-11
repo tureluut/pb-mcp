@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -436,5 +436,52 @@ if (win) {
   assert.equal(cleanup.status, 0, `cleanup probe exit ${cleanup.status}: ${cleanup.stdout}${cleanup.stderr}`);
   assert.equal(cleanup.stdout.trim(), 'cleanup recovered');
   assert.equal(cleanup.stderr.trim(), `pbmcp: could not remove temporary workspace: ${scratch}/locked-workspace`);
+
+  const lockedProject = join(scratch, 'locked-project');
+  mkdirSync(lockedProject);
+  const lockedEntry = join(lockedProject, 'main.pb');
+  writeFileSync(lockedEntry, '\uFEFFEnableExplicit\nEnd\n');
+  compile(hello, join(lockedProject, 'main.exe'));
+  copyFileSync(join(lockedProject, 'main.exe'), join(lockedProject, 'PureBasic.exe'));
+  const lockedSource = join(scratch, 'locked-executable-probe.pb');
+  const lockedExe = join(scratch, 'locked-executable-probe.exe');
+  // Lock after real staging, before removal, without a filesystem polling race.
+  writeFileSync(lockedSource, '\uFEFFEnableExplicit\n' + includes.slice(0, 6).map(name =>
+    `XIncludeFile "${join(root, 'src', name + '.pb')}"`).join('\n') + `
+Global lockedFile.i, ownedDir.s
+Procedure LockStagedExecutable(SourceFile$, ProjectRoot$, *copy.TempCopyT)
+  MakeTempCopy(SourceFile$, ProjectRoot$, *copy)
+  If Not *copy\\ok : End 40 : EndIf
+  ownedDir = *copy\\dir
+  lockedFile = ReadFile(#PB_Any, PathJoin(GetPathPart(*copy\\file), ProgramParameter(0)), #PB_File_SharedRead)
+  If lockedFile = 0 : End 41 : EndIf
+EndProcedure
+Macro MakeTempCopy
+  LockStagedExecutable
+EndMacro
+XIncludeFile "${join(root, 'src', 'tool_run.pb')}"
+UndefineMacro MakeTempCopy
+XIncludeFile "${join(root, 'src', 'tools.pb')}"
+If ProgramParameter(0) = "--job-worker" : End RunJobWorker() : EndIf
+If OpenConsole() = 0 : End 1 : EndIf
+NewList arguments$()
+Define result.RunResultT
+RunConsoleProgram("${compiler}", "${lockedEntry}", "", arguments$(), 1000, @result)
+CloseFile(lockedFile)
+CleanupTempDir(ownedDir)
+If result\\hasRun : End 42 : EndIf
+If result\\stagingError = "" : End 43 : EndIf
+If result\\compileRes\\durationMs <> 0 : End 44 : EndIf
+If FileSize(ownedDir) <> -1 : End 45 : EndIf
+PrintN(result\\stagingError)
+CloseConsole()
+`);
+  compile(lockedSource, lockedExe);
+  for (const [name, diagnostic] of [['main.exe', 'stale staged executable'], ['PureBasic.exe', 'stale fallback executable']]) {
+    const locked = spawnSync(lockedExe, [name], { env, encoding: 'utf8', timeout: 10000, windowsHide: true });
+    assert.equal(locked.status, 0, `locked ${name}: exit ${locked.status}: ${locked.stdout}${locked.stderr}`);
+    assert.ok(locked.stdout.includes(diagnostic), locked.stdout);
+    assert.match(locked.stderr, /could not remove temporary workspace:/);
+  }
 }
-console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, stderr caps/UTF-8/deadlines, cleanup diagnostics); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);
+console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, stderr caps/UTF-8/deadlines, cleanup diagnostics, locked stale executables); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);

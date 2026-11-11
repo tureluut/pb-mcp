@@ -46,6 +46,7 @@ try {
   ].join('\n'), { mode: 0o755 });
   const compiler = join(scratch, 'compiler', 'compilers', 'pbcompiler');
   writeFileSync(compiler, '#!/bin/bash\nexit 99\n', { mode: 0o755 });
+  copyFileSync(compiler, join(scratch, 'bin', 'pbcompiler'));
   const inheritedOut = join(scratch, 'inherited output sentinel');
   writeFileSync(inheritedOut, 'keep this file\n');
   {
@@ -86,7 +87,12 @@ try {
     const failedBuild = build([], { FAKE_BUILD_STATUS: '8' });
     assert.equal(failedBuild.status, 1, failedBuild.stderr || failedBuild.stdout);
     assert.equal(build(['check']).status, 99, 'syntax check did not bypass the shared build helper');
-    console.log('build.sh tests passed (shared build arguments, acceptance target/default and override, failure propagation)');
+    const noHomeEnv = { ...env, PUREBASIC_HOME: '' };
+    delete noHomeEnv.HOME;
+    const noHome = run(bash, [join(scratch, 'build.sh')], { cwd: scratch, timeout: 15000, env: noHomeEnv });
+    assert.equal(noHome.status, 0, noHome.stderr || noHome.stdout);
+    assert.match(readFileSync(buildArgsLog, 'utf8').split('\n')[0], /[\\/]pbcompiler$/);
+    console.log('build.sh tests passed (shared build arguments, acceptance target/default and override, failure propagation, unset HOME)');
   }
 
   if (win) {

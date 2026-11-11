@@ -118,6 +118,7 @@ Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$
   *res\timedOut = #False
   *res\durationMs = 0
   *res\hasRun = #False
+  *res\stagingError = ""
 
   Protected t0.i = ElapsedMilliseconds()
 
@@ -157,7 +158,7 @@ Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$
 
   Protected compileFailed.i = Bool(*res\compileRes\spawnFailed Or *res\compileRes\timedOut Or *res\compileRes\cancelled Or *res\compileRes\exitCode <> 0 Or ListSize(*res\compileErrors()) > 0)
 
-  If compileFailed = #False
+  If *res\stagingError = "" And compileFailed = #False
     ; defense in depth: if the output switch was ignored but the compiler
     ; fell back to its default name in its cwd (the temp dir), use that.
     ; The fallback name follows the per-OS output naming (Windows: the 5.73

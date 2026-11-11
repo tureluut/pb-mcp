@@ -292,6 +292,16 @@ run this opt-in service with personal/cloud credentials; use a disposable VM or
 container, restricted filesystem and outbound network, or a safer VPN/SSH
 alternative.
 
+Before releasing changes to the HTTPS gateway, run its local integration check
+from a source checkout with stock Caddy installed (Git Bash on Windows):
+
+    CADDY_EXE='C:/path/to/caddy.exe' REQUIRE_HTTP_GATEWAY=1 node --test test/http.test.mjs
+
+Use the native Caddy path on Linux. The check uses loopback connections and a
+temporary local certificate authority, without a public endpoint or hosted CI.
+Setting `REQUIRE_HTTP_GATEWAY=1` makes a missing Caddy executable fail instead
+of skipping gateway coverage.
+
 ## 4. Docs index (optional)
 
 The bundle ships a ready `index.json`; the docs tools
@@ -301,6 +311,10 @@ Source builds automatically generate the index from the selected compiler's
 installed help and verify their versions match. After upgrading PureBasic,
 rebuild with `build.cmd` / `bash build.sh`, or regenerate the bundle with
 `make-dist.cmd` / `bash make-dist.sh`, then reconnect the client.
+Compare the connected `pb_version` server version and source revision with
+`dist/pbmcp.exe version` (Linux: `dist/pbmcp version`) to confirm the client is
+running the rebuilt server. An existing process keeps its old version until
+the MCP connection is restarted.
 
 To deliberately use a different PureBasic help version, drop its
 `index-<version>.json` next to the binary or set `PUREBASIC_MCP_INDEX`. The

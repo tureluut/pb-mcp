@@ -4,6 +4,9 @@
 
 ### Added
 
+- Local regressions for locked normal/fallback staged executables and compiler
+  discovery without `HOME`. Documented the required local Caddy gateway check
+  and post-build verification of the connected MCP server's source revision.
 - Local regressions use the real compiler for numeric revisions and overlapping
   builds, check matching package indexes, and verify complete retry durations.
 - Acceptance-suite startup reports the selected executable and its source revision.
@@ -115,6 +118,10 @@
 
 ### Fixed
 
+- `pb_run` no longer attempts to execute a copied executable when removing a
+  stale staged output fails. Reused run results also clear old staging errors.
+- Linux build discovery continues through the system locations and `PATH` when
+  `HOME` is unset.
 - Failed temporary-workspace cleanup reports the retained path on stderr without
   changing tool results. Empty or already-removed paths remain quiet.
 - Best-practice notes detect `Global` declarations inside `ProcedureC` callbacks.

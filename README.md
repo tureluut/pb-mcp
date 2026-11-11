@@ -225,6 +225,18 @@ that covers their compiler and extraction subprocesses.
 Test runs use separate temporary directories so overlapping local checks do not
 overwrite each other's fixtures or session files.
 
+For releases using the documented HTTPS gateway, also run the stock Caddy
+integration locally. Point `CADDY_EXE` at an installed Caddy executable and
+require the gateway check so it cannot silently skip (Git Bash on Windows):
+
+    CADDY_EXE='C:/path/to/caddy.exe' REQUIRE_HTTP_GATEWAY=1 node --test test/http.test.mjs
+
+On Linux, use the native Caddy path, for example `/usr/bin/caddy`.
+The test uses loopback connections and a temporary local certificate authority;
+it needs no public endpoint or hosted CI. Without `CADDY_EXE`, the ordinary
+acceptance suite skips gateway integration. `REQUIRE_HTTP_GATEWAY=1` makes a
+missing executable fail the check.
+
 ## Distribution
 
     make-dist.cmd    (Windows)  /  make-dist.sh    (Linux)
@@ -259,6 +271,11 @@ and reject overlapping runs. Normal success, failure, and catchable Linux
 interruptions release the lock. A hard termination can leave it behind; remove
 the empty lock directory only after confirming no packaging process is active,
 then rerun the packaging command.
+
+After publishing, restart the client's PureBasic MCP connection. Compare the
+server version and source revision from its `pb_version` tool with
+`dist/pbmcp.exe version` (Linux: `dist/pbmcp version`). Rebuilding files does not
+replace an already-running server process.
 
 ## Companion skill
 
