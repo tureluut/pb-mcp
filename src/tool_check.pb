@@ -1026,10 +1026,10 @@ Procedure.i ProjectVisitDirectory(Source$, Destination$, Depth.i, *stage.Project
       *stage\error = "unsupported special filesystem entry in project tree: " + sourceEntry$
       Break
     EndIf
+    If LCase(name$) = ".git" Or LCase(name$) = ".hg" Or LCase(name$) = ".svn"
+      Continue
+    EndIf
     If kind = 1
-      If LCase(name$) = ".git" Or LCase(name$) = ".hg" Or LCase(name$) = ".svn"
-        Continue
-      EndIf
       If CopyTree And Not ProjectTimeAvailable(*stage, sourceEntry$) : Break : EndIf
       If Not ProjectVisitDirectory(sourceEntry$, destinationEntry$, Depth + 1, *stage, CopyTree)
         Break

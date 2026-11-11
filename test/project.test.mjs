@@ -108,6 +108,39 @@ test("project-staging: explicit encompassing root resolves a parent-relative inc
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("project-staging: VCS metadata files and directories are excluded", { concurrency: false }, () => {
+  const root = scratch("pb-vcs-metadata-");
+  try {
+    put(root, ".git", "gitdir: /original/repository/.git/worktrees/example\n");
+    put(root, ".hg", "metadata file\n");
+    put(root, ".svn/entries", "metadata directory\n");
+    put(root, "nested/.git/config", "metadata directory\n");
+    put(root, "nested/.hg/config", "metadata directory\n");
+    put(root, "nested/.svn", "metadata file\n");
+    put(root, ".gitignore", "retained\n");
+    put(root, ".hidden/data.txt", "retained\n");
+    const file = put(root, "main.pb", [
+      "EnableExplicit",
+      ...[".git", ".hg", ".svn", "nested/.git", "nested/.hg", "nested/.svn"].map(
+        (path) => `If FileSize("${path}") <> -1 : End 10 : EndIf`),
+      'If FileSize(".gitignore") < 0 Or FileSize(".hidden/data.txt") < 0 : End 11 : EndIf',
+      'If OpenConsole() : PrintN("VCS metadata excluded") : CloseConsole() : EndIf',
+      "",
+    ].join("\n"));
+    const include = put(root, "include-metadata.pb", 'EnableExplicit\nDataSection\nmetadata:\nIncludeBinary ".git"\nEndDataSection\n');
+    const before = tempDirs();
+    const checked = check(include);
+    assert.equal(isToolError(checked), true, resultText(checked));
+    assert.match(resultText(checked), /\.git/);
+    const result = run(file);
+    assert.equal(isToolError(result), false, resultText(result));
+    assert.match(resultText(result), /VCS metadata excluded/);
+    assert.match(readFileSync(join(root, ".git"), "utf8"), /^gitdir:/);
+    assert.ok(existsSync(join(root, ".svn/entries")), "original metadata stays intact");
+    assertNoOwnedTemps(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("project-safety: invalid roots, entry types and separator-boundary escapes are rejected", { concurrency: false }, () => {
   const root = scratch("pb-safety-roots-");
   try {

@@ -122,7 +122,8 @@ interpretation; the root only selects what gets staged:
 - **What is copied** — the complete tree (sources, `.pbi`, DLLs/shared
   libraries, libraries, resources, data, empty directories), preserving
   relative paths and Linux file permissions, including executable helpers.
-  Only VCS metadata (`.git`, `.hg`, `.svn`) is excluded.
+  Only VCS metadata (`.git`, `.hg`, `.svn` files and directories, including
+  Git worktree pointer files) is excluded.
 - **Limits** — 10,000 entries, 256 MiB of regular-file bytes, nesting depth
   64, 15 s staging time. Exceeding one returns an actionable error; narrow
   the root.
@@ -212,9 +213,10 @@ Standalone server tests use the root executable unless `PBMCP_EXE` selects
 another build. Check that override before testing so it points at the new binary.
 The full suite prints the selected executable and its version, including the
 source revision, before running checks.
-When using the default executable, it warns if that binary's commit differs
-from the checkout's `HEAD`. Explicit `PBMCP_EXE` targets are exempt; this warning
-does not detect uncommitted source changes within the same commit.
+When using the default executable, it stops before testing if that binary's
+known commit differs from the checkout's `HEAD`. Explicit `PBMCP_EXE` targets
+are exempt; this check does not detect uncommitted source changes within the
+same commit.
 The full suite includes 1,200 startup/shutdown sessions and deliberate timeout
 tests; run it at the acceptance gate below rather than after every small edit.
 

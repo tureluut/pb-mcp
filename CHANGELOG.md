@@ -68,6 +68,10 @@
 
 ### Changed
 
+- Project staging excludes VCS metadata files as well as directories, including
+  Git worktree `.git` pointer files; local regressions cover both compiler tools.
+- Standalone acceptance tests fail before testing a default executable with a
+  known Git revision mismatch. Explicit `PBMCP_EXE` targets remain exempt.
 - Final server compilation has a five-minute timeout; timed-out builds discard
   their private index snapshot and do not publish a package index.
 - Compiler checks validate and stage the project before reading source text;
