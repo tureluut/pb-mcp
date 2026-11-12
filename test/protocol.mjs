@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -295,8 +295,8 @@ for (const fileMode of [false, true]) {
 const frameLimit = 1024 * 1024;
 const ping = JSON.stringify(request('boundary'));
 const padded = bytes => ping + ' '.repeat(bytes - Buffer.byteLength(ping));
-for (const fileMode of [false, true]) for (const bytes of [frameLimit, frameLimit + 1, frameLimit * 3]) {
-  const input = padded(bytes) + '\n' + JSON.stringify(request('after-large-frame')) + '\n';
+for (const fileMode of [false, true]) for (const ending of ['\n', '\r\n']) for (const bytes of [frameLimit, frameLimit + 1, frameLimit * 3]) {
+  const input = padded(bytes) + ending + JSON.stringify(request('after-large-frame')) + ending;
   const [first, next, extra] = rawSession(input, fileMode);
   if (bytes === frameLimit) assert.deepEqual(first, { jsonrpc: '2.0', id: 'boundary', result: {} });
   else {
@@ -306,6 +306,44 @@ for (const fileMode of [false, true]) for (const bytes of [frameLimit, frameLimi
   }
   assert.deepEqual(next, { jsonrpc: '2.0', id: 'after-large-frame', result: {} });
   assert.equal(extra, undefined, 'one oversized frame produced multiple errors');
+}
+for (const fileMode of [false, true]) {
+  assert.deepEqual(rawSession(padded(frameLimit), fileMode), [{ jsonrpc: '2.0', id: 'boundary', result: {} }]);
+  for (const suffix of [' ', '\r', '\r\r\n']) {
+    const [response, extra] = rawSession(padded(frameLimit) + suffix, fileMode);
+    assert.equal(response.error?.code, -32600, JSON.stringify(response));
+    assert.match(response.error.message, /exceeds 1048576 bytes/);
+    assert.equal(extra, undefined, 'one oversized frame produced multiple errors');
+  }
+}
+// A pending CR at the limit must wait for LF without rejecting or filling the buffer.
+for (const suffix of ['\n', 'x\n']) {
+  const child = spawn(exe, [], { cwd: root, env, windowsHide: true });
+  let stdout = '', stderr = '', failure;
+  child.stdout.setEncoding('utf8').on('data', text => stdout += text);
+  child.stderr.setEncoding('utf8').on('data', text => stderr += text);
+  child.on('error', error => { failure = error; });
+  child.stdin.on('error', error => { failure = error; });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+  try {
+    child.stdin.write(padded(frameLimit) + '\r');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(stdout, '', 'pending CR was rejected before the next byte');
+    child.stdin.end(suffix + JSON.stringify(request('after-split-frame')) + '\n');
+    assert.equal(await closed, 0, stderr);
+    assert.ifError(failure);
+    const [first, next, extra] = stdout.trim().split('\n').map(JSON.parse);
+    if (suffix === '\n') assert.deepEqual(first, { jsonrpc: '2.0', id: 'boundary', result: {} });
+    else assert.equal(first.error?.code, -32600);
+    assert.deepEqual(next, { jsonrpc: '2.0', id: 'after-split-frame', result: {} });
+    assert.equal(extra, undefined);
+  } finally {
+    clearTimeout(timer);
+    child.stdin.destroy();
+    child.kill('SIGKILL');
+    await closed;
+  }
 }
 const unfinished = spawnSync(exe, [], { input: padded(frameLimit * 3), cwd: root, env,
   encoding: 'utf8', timeout: 5000, windowsHide: true });
@@ -386,4 +424,4 @@ for (const fileMode of [false, true]) {
   const boundaryId = String.fromCodePoint(0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff);
   assert.deepEqual(session([request(boundaryId)], fileMode), [{ jsonrpc: '2.0', id: boundaryId, result: {} }]);
 }
-console.log('protocol tests passed (envelopes/calls, exact numeric IDs, Unicode/depth/NUL/frame limits and recovery, batch framing, notifications, execution hints, unknown tools/arguments)');
+console.log('protocol tests passed (envelopes/calls, exact numeric IDs, Unicode/depth/NUL/frame limits and recovery, LF/CRLF/split-read boundaries, batch framing, notifications, execution hints, unknown tools/arguments)');

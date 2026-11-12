@@ -335,6 +335,8 @@ session. Check each coherent edit batch before delivery. `pb_run` rejects
 arguments containing double quotes, NUL, or newlines. Supported arguments are
 passed as separate program parameters. Its executable and compiler artifacts stay in temporary
 storage. Relative includes and runtime data paths use the staged project.
+Program output retains leading/trailing spaces, tabs, and line breaks within
+the existing output caps; whitespace-only stdout is distinct from an empty stream.
 Processes that remain in each run's Windows job or Linux process group are
 terminated after normal exit, timeout, cancellation, or server termination. On
 Linux, a descendant can escape this cleanup by creating a new session or
@@ -434,7 +436,7 @@ rounding; fractional and out-of-range IDs receive `-32600` with a null ID.
 Integer tool arguments (`limit` and `timeoutMs`) are also checked before
 floating-point rounding. Exact integer forms such as `2.0` and `1e3` remain
 valid within each argument's bounds; fractional values return `-32602`.
-Request lines, including replay files, are limited to 1 MiB (1,048,576 bytes before the LF).
+Request lines, including replay files, are limited to 1 MiB (1,048,576 bytes excluding the LF or CRLF terminator).
 An oversized line receives error `-32600` with a null ID and is discarded
 through its next LF; subsequent requests are processed normally.
 JSON nesting is limited to 128 object/array levels, including the request
@@ -476,6 +478,7 @@ on Linux.
 New records use UTC timestamps with a `Z` suffix; existing records are preserved.
 Concurrent clients serialize appends. A busy metrics file is retried for up to
 500 ms; logging failures remain nonfatal and do not change tool results.
+Sustained contention can drop records after that deadline; metrics are best effort.
 
 ## PureBasic version support
 

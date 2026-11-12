@@ -55,6 +55,30 @@ assert.ok(!run.includes('source=' + project + sep), run);
 assert.match(run, /source=.*[\\/]project[\\/]/);
 assert.ok(run.includes('payload=97') && run.includes('data=relative-data'), run);
 assert.deepEqual(snapshot(project), before, 'compiler modified the project or left output beside its source');
+const whitespaceOutput = join(project, 'whitespace-output.pb');
+writeFileSync(whitespaceOutput, '\uFEFF' + `EnableExplicit
+If OpenConsole()
+  Select ProgramParameter(0)
+    Case "text"
+      Print("  value  " + Chr(9))
+      ConsoleError("  error  " + Chr(9))
+    Case "whitespace"
+      Print(" " + Chr(9) + Chr(10))
+      ConsoleError(" " + Chr(9))
+  EndSelect
+  CloseConsole()
+EndIf
+`);
+for (const [mode, stdout, stderr] of [
+  ['text', '  value  \t', '  error  \t\n'],
+  ['whitespace', ' \t\n', ' \t\n'],
+  ['empty', '(empty)', ''],
+]) {
+  const output = ok(invoke('pb_run', { file: whitespaceOutput, args: [mode] }));
+  const marker = '\n--- stdout ---\n';
+  assert.equal(output.slice(output.indexOf(marker)), marker + stdout + (stderr ? '\n--- stderr ---\n' + stderr : ''),
+    `${mode}: program output whitespace changed`);
+}
 const missingInclude = join(project, 'missing-include.pb');
 writeFileSync(missingInclude, 'EnableExplicit\nXIncludeFile "nested/absent.pbi"\n');
 for (const tool of ['pb_check', 'pb_run']) {
@@ -158,14 +182,14 @@ for (const tool of ['pb_check', 'pb_run']) {
 const cappedOutput = join(scratch, 'capped-output.pb');
 writeFileSync(cappedOutput, '\uFEFFEnableExplicit\nIf OpenConsole()\n' +
   '  Define value.s = LSet("x", Val(ProgramParameter(0)), "x") + "🚀tail"\n' +
-  '  If ProgramParameter(1) = "stderr" : ConsoleError(value) : Else : PrintN(value) : EndIf\n' +
+  '  If ProgramParameter(1) = "stderr" : ConsoleError(value) : Else : Print(value) : EndIf\n' +
   '  CloseConsole()\nEndIf\n');
 for (const [stream, cap] of [['stdout', 10000], ['stderr', 4000]]) {
   for (const offset of [-2, -1, 0]) {
     const output = ok(invoke('pb_run', { file: cappedOutput, args: [String(cap + offset), stream] }));
     const kept = offset === -1 ? cap - 1 : cap;
     const prefix = ('x'.repeat(cap + offset) + '🚀tail').slice(0, kept);
-    assert.ok(output.includes(prefix + '\n… [+' + (cap + offset + 6 - kept) + ' chars truncated]'), output.slice(-150));
+    assert.ok(output.includes(prefix + '\n… [+' + (cap + offset + 6 + (stream === 'stderr' ? 1 : 0) - kept) + ' chars truncated]'), output.slice(-150));
     assert.ok(!output.includes('\uFFFD'), 'output cap damaged an emoji');
   }
 }
@@ -516,4 +540,4 @@ CloseConsole()
     assert.match(locked.stderr, /could not remove temporary workspace:/);
   }
 }
-console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, stderr caps/UTF-8/deadlines, cleanup diagnostics, locked stale executables); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);
+console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, output whitespace, stderr caps/UTF-8/deadlines, cleanup diagnostics, locked stale executables); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);

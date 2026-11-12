@@ -132,7 +132,10 @@ Procedure.s RequestBytesError(*Buffer, Bytes.i)
 EndProcedure
 
 Procedure DecodeInputFrame(*frame.InputFrameT, Bytes.i)
-  While Bytes > 0 And PeekA(*gInputBuffer + Bytes - 1) = 13 : Bytes - 1 : Wend
+  If Bytes > #MAX_FRAME_BYTES
+    *frame\error = "Request line exceeds 1048576 bytes"
+    ProcedureReturn
+  EndIf
   *frame\error = RequestBytesError(*gInputBuffer, Bytes)
   If *frame\error <> "" : ProcedureReturn : EndIf
   If Bytes > 0 : *frame\text = PeekS(*gInputBuffer, Bytes, #PB_UTF8 | #PB_ByteLength) : EndIf
@@ -140,7 +143,7 @@ EndProcedure
 
 ; One complete frame, zero when polling would block, or -1 at EOF.
 Procedure.i ReadInputFrame(*frame.InputFrameT, Wait.i)
-  Protected i.i, consumed.i, n.i, available.i, ready.i
+  Protected i.i, consumed.i, n.i, available.i, ready.i, frameBytes.i
   *frame\text = "" : *frame\error = ""
   Repeat
     consumed = 0
@@ -148,11 +151,9 @@ Procedure.i ReadInputFrame(*frame.InputFrameT, Wait.i)
       If PeekA(*gInputBuffer + i) = 10
         ready = Bool(Not gInputDiscarding)
         If ready
-          If i > #MAX_FRAME_BYTES
-            *frame\error = "Request line exceeds 1048576 bytes"
-          Else
-            DecodeInputFrame(*frame, i)
-          EndIf
+          frameBytes = i
+          If frameBytes > 0 And PeekA(*gInputBuffer + frameBytes - 1) = 13 : frameBytes - 1 : EndIf
+          DecodeInputFrame(*frame, frameBytes)
         EndIf
         consumed = i + 1
         MoveMemory(*gInputBuffer + consumed, *gInputBuffer, gInputLength - consumed)
@@ -164,10 +165,13 @@ Procedure.i ReadInputFrame(*frame.InputFrameT, Wait.i)
     If consumed : Continue : EndIf
     gInputScan = gInputLength
     If gInputLength > #MAX_FRAME_BYTES And Not gInputDiscarding
-      gInputDiscarding = #True
-      gInputLength = 0 : gInputScan = 0
-      *frame\error = "Request line exceeds 1048576 bytes"
-      ProcedureReturn 1
+      ; Allow one pending CR beyond the payload limit only while waiting for LF.
+      If gInputEof Or gInputLength <> #MAX_FRAME_BYTES + 1 Or PeekA(*gInputBuffer + gInputLength - 1) <> 13
+        gInputDiscarding = #True
+        gInputLength = 0 : gInputScan = 0
+        *frame\error = "Request line exceeds 1048576 bytes"
+        ProcedureReturn 1
+      EndIf
     EndIf
     If gInputDiscarding : gInputLength = 0 : gInputScan = 0 : EndIf
     If gInputEof
@@ -180,7 +184,7 @@ Procedure.i ReadInputFrame(*frame.InputFrameT, Wait.i)
     EndIf
     If gInputLength >= gInputCapacity
       gInputCapacity * 2
-      If gInputCapacity > #MAX_FRAME_BYTES + 1 : gInputCapacity = #MAX_FRAME_BYTES + 1 : EndIf
+      If gInputCapacity > #MAX_FRAME_BYTES + 2 : gInputCapacity = #MAX_FRAME_BYTES + 2 : EndIf
       Protected *grown = ReAllocateMemory(*gInputBuffer, gInputCapacity)
       If *grown = 0 : End 1 : EndIf
       *gInputBuffer = *grown

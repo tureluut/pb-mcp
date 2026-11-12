@@ -147,6 +147,13 @@
 
 ### Fixed
 
+- Stdio and replay accept the same 1 MiB payload with LF or CRLF, including
+  split CRLF reads; oversized and unterminated over-limit frames still fail.
+- `pb_run` preserves leading/trailing spaces, tabs, and line breaks in captured
+  program output, including whitespace-only stdout and stderr, within its caps.
+- Metrics tests verify exact counts in a bounded concurrent batch and record
+  integrity during 4,000 concurrent attempts, allowing the logger's documented
+  best-effort timeout drops during sustained contention.
 - Undeclared-variable hints preserve string markers and pointer names instead
   of suggesting an invalid native type suffix. Source hints ignore strings and
   comments and handle LF, CRLF, and CR line endings consistently.

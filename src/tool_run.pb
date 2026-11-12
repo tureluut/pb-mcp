@@ -84,14 +84,14 @@ Procedure.s FormatRunResult(*res.RunResultT, File$)
   EndIf
   out$ + FormatWarnings(*res\compileWarnings())
   out$ + Chr(10) + "--- stdout ---"
-  If TrimAll(*res\runRes\stdout) = ""
+  If *res\runRes\stdout = ""
     out$ + Chr(10) + "(empty)"
   Else
-    out$ + Chr(10) + CapText(TrimAll(*res\runRes\stdout), #RUN_SECTION_CAP)
+    out$ + Chr(10) + CapText(*res\runRes\stdout, #RUN_SECTION_CAP)
   EndIf
-  If TrimAll(*res\runRes\stderr) <> ""
+  If *res\runRes\stderr <> ""
     out$ + Chr(10) + "--- stderr ---"
-    out$ + Chr(10) + CapText(TrimAll(*res\runRes\stderr), 4000)  ; min(RUN_SECTION_CAP, 4000)
+    out$ + Chr(10) + CapText(*res\runRes\stderr, 4000)  ; min(RUN_SECTION_CAP, 4000)
   EndIf
   ProcedureReturn CapText(out$, 18000)
 EndProcedure
