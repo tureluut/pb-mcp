@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + (process.platform === 'win32' ? '.exe' : '')));
 const source = join(root, 'test', 'fixtures', 'hello.pb');
-const tempRoot = resolve(tmpdir());
 const scratch = makeScratch('metrics');
 const running = new Set();
 try {
@@ -144,7 +142,8 @@ CloseConsole()
     child.stdout.setEncoding('utf8').on('data', text => stdout += text);
     child.stderr.setEncoding('utf8').on('data', text => stderr += text);
     child.on('error', value => { error = value; });
-    const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
+    // 4,000 synchronized file appends can exceed 30 seconds on Windows.
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
     const worker = { child, done: new Promise(resolve => child.on('close', code => {
       clearTimeout(timer);
       running.delete(worker);
@@ -205,8 +204,5 @@ CloseConsole()
   const remaining = [...running];
   for (const worker of remaining) worker.child.kill('SIGKILL');
   await Promise.all(remaining.map(worker => worker.done));
-  assert.equal(dirname(scratch), tempRoot);
-  assert.ok(basename(scratch).startsWith('pbmcp-metrics-'));
-  rmSync(scratch, { recursive: true, force: true });
 }
 console.log('metrics tests passed (UTC, 4,000 concurrent records, preserved history/UTF-8, lock retry/deadline/exit recovery)');

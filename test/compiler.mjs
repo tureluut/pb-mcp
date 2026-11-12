@@ -75,6 +75,38 @@ for (const tool of ['pb_check', 'pb_run']) {
   assert.ok(!text(failed).includes('PureBasic has no `Dim'), 'hint used the main file instead of the included file');
 }
 
+const hintSource = join(scratch, 'hints.pb');
+for (const assignment of ['count = 1', 'text$ = "hello"', '*buffer = 0']) {
+  const identifier = assignment.split(' ')[0];
+  writeFileSync(hintSource, '\uFEFFEnableExplicit\n' + assignment + '\n');
+  const failed = invoke('pb_check', { file: hintSource });
+  assert.equal(failed.result.isError, true, text(failed));
+  const declaration = text(failed).match(/e\.g\. `(Define [^`]+)`/)?.[1];
+  assert.equal(declaration, 'Define ' + identifier, text(failed));
+  writeFileSync(hintSource, '\uFEFFEnableExplicit\n' + declaration + '\n' + assignment + '\n');
+  ok(invoke('pb_check', { file: hintSource }));
+}
+for (const line of [
+  'MissingCommand() ; Dim value As Integer',
+  'MissingCommand() ; Sub Example',
+  'MissingCommand("Dim value As Integer Sub Example")',
+  String.raw`MissingCommand(~"escaped \" Dim value As Integer Sub Example")`,
+]) {
+  writeFileSync(hintSource, '\uFEFFEnableExplicit\n' + line + '\n');
+  const failed = invoke('pb_check', { file: hintSource });
+  assert.equal(failed.result.isError, true, text(failed));
+  assert.match(text(failed), /Hint: that command does not exist/);
+  assert.ok(!text(failed).includes('PureBasic has no `Dim'), text(failed));
+  assert.ok(!text(failed).includes('no Sub/End Sub'), text(failed));
+}
+for (const newline of ['\n', '\r\n', '\r']) {
+  writeFileSync(hintSource, '\uFEFF' + ['EnableExplicit', 'Dim value As Integer', ''].join(newline));
+  const failed = invoke('pb_check', { file: hintSource });
+  assert.equal(failed.result.isError, true, text(failed));
+  assert.match(text(failed), /Hint: PureBasic has no `Dim/);
+  assert.match(text(failed), /Line 2: 'Dim' syntax/);
+}
+
 const hello = join(root, 'test', 'fixtures', 'hello.pb');
 const warningSource = join(scratch, 'warnings.pb');
 const warningMetrics = join(scratch, 'warning-metrics.jsonl');

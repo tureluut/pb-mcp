@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeScratch } from './scratch.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const tempRoot = join(root, 'tmp');
-mkdirSync(tempRoot, { recursive: true });
-const scratch = mkdtempSync(join(tempRoot, 'packaging-'));
-assert.equal(dirname(scratch), tempRoot);
+const scratch = makeScratch('packaging');
 const win = process.platform === 'win32';
 const script = join(scratch, win ? 'make-dist.cmd' : 'make-dist.sh');
 const dist = join(scratch, 'dist');
@@ -48,7 +46,7 @@ function assertNoStaging(detail = '') {
   assert.equal(existsSync(lock), false, `publish lock was not released${detail ? `\n${detail}` : ''}`);
 }
 
-try {
+{
   copyFileSync(join(root, win ? 'make-dist.cmd' : 'make-dist.sh'), script);
   mkdirSync(join(scratch, 'src'), { recursive: true });
   mkdirSync(join(scratch, 'test'), { recursive: true });
@@ -258,8 +256,4 @@ try {
   }
 
   console.log(`packaging tests passed (${win ? 'make-dist.cmd' : 'make-dist.sh'}: build/copy/smoke/docs/test/move/publish/restore failures, successful replacement${win ? ', locked executable' : ''})`);
-} finally {
-  const resolved = join(tempRoot, scratch.slice(tempRoot.length + 1));
-  if (dirname(resolved) !== tempRoot) throw new Error(`unsafe cleanup target: ${resolved}`);
-  rmSync(resolved, { recursive: true, force: true });
 }

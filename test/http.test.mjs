@@ -512,6 +512,29 @@ test("http-protocol: raw JSON validation runs before request, notification, and 
   }
 });
 
+test("http-protocol: integer tool arguments retain decimal precision", { concurrency: false }, async (t) => {
+  const server = await startServer(t, undefined, { compilerTools: true });
+  for (const [name, key, token] of [
+    ["pb_docs_search", "limit", "1.0000000000000001"],
+    ["pb_docs_search", "limit", "25.0000000000000001"],
+    ["pb_run", "timeoutMs", "1000.0000000000000001"],
+    ["pb_run", "timeoutMs", "60000.0000000000000001"],
+  ]) {
+    const args = name === "pb_run" ? { file: join(server.root, "absent.pb") } : { query: "window" };
+    const body = JSON.stringify(request(1, "tools/call", { name, arguments: { ...args, [key]: "__integer__" } }))
+      .replace('"__integer__"', token);
+    const response = await post(server.port, body, { "MCP-Protocol-Version": VERSION });
+    assert.equal(response.status, 200, response.body);
+    const error = JSON.parse(response.body).error;
+    assert.equal(error?.code, -32602, response.body);
+    assert.equal(error.message, `Invalid arguments for tool ${name}: Expected integer, received ${token} at ${key}`);
+  }
+  const valid = await post(server.port,
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pb_docs_search","arguments":{"query":"window","limit":2e0}}}',
+    { "MCP-Protocol-Version": VERSION });
+  assert.equal(JSON.parse(valid.body).result?.isError, false, valid.body);
+});
+
 test("http-protocol: error responses require an exact integer code and a string message", { concurrency: false }, async (t) => {
   const server = await startServer(t);
   const invalid = [null, [], {}, { code: -32603 }, { message: "failure" },

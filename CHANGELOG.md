@@ -4,6 +4,10 @@
 
 ### Added
 
+- Command-line usage through `--help` and `-h`, including replay, scanning,
+  version, stdio, and authenticated HTTP options.
+- Local regressions for exact integer tool arguments and failed-test diagnostic
+  retention, including nested suites and runtime workspace cleanup.
 - Executable paths in `pb_version` and the UTF-8 version CLI, with local
   regressions identifying selected and relocated Unicode server binaries.
 - A manual local benchmark (`node test/benchmark.mjs`) for handshake latency,
@@ -73,6 +77,9 @@
 
 ### Changed
 
+- Failed test processes retain their remaining diagnostic files and print the
+  directory on stderr; successful runs and runtime workspaces are cleaned up.
+  Build and packaging tests now share the same scratch-directory lifecycle.
 - HTTP credential setup generates the token and verifier in one Node process,
   keeping the plaintext token out of process arguments; a local regression
   executes the documented recipe.
@@ -140,6 +147,17 @@
 
 ### Fixed
 
+- Undeclared-variable hints preserve string markers and pointer names instead
+  of suggesting an invalid native type suffix. Source hints ignore strings and
+  comments and handle LF, CRLF, and CR line endings consistently.
+- The optional online crawler rejects reference pages that do not match the
+  manual's title/heading layout, preserving the previous mirror on HTTP 200
+  error pages. Reference discovery counts no longer allocate and sort a copy.
+- Local acceptance stress budgets cover slower Windows process launches and
+  4,000 synchronized metrics appends without reducing either workload or changing
+  server execution or lock-wait deadlines.
+- Integer tool arguments reject fractional decimal values that would otherwise
+  round to integers, consistently across stdio, replay, batches, and HTTP.
 - Windows workspace cleanup removes runtime-created junctions/reparse points
   without traversing their external targets, with success and timeout regressions.
 - Standalone acceptance tests warn when the default executable's build commit

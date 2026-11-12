@@ -92,6 +92,21 @@ function validateCommandPage(body, rel) {
   }
 }
 
+// shortcut: validate DocMaker's title/heading layout; update this check if the manual template changes.
+function validateReferencePage(body, name) {
+  const html = body.toString('latin1');
+  const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]
+    .replace(/<[^>]*>/g, '').trim();
+  const content = html.match(/<body\b[^>]*>([\s\S]*?)<\/body\s*>/i)?.[1] || '';
+  const heading = content.match(/<p\b[^>]*\balign\s*=\s*["']?center\b[^>]*>\s*<b\b[^>]*>\s*<font\b[^>]*>([\s\S]*?)<\/font\s*>/i)?.[1]
+    .replace(/<[^>]*>/g, '').trim();
+  const manualIndex = name.toLowerCase() === 'reference.html' && /^Pure\s*Basic Reference Manual$/i.test(title || '') &&
+    /href\s*=\s*["']?(?:\.\.\/)?(?:reference\/)?[a-z0-9_]+\.html\b/i.test(content);
+  if (!title || (!manualIndex && heading !== title)) {
+    throw new Error(`reference/${name}: expected PureBasic reference page title and heading`);
+  }
+}
+
 async function pool(items, worker) {
   const queue = [...items];
   const runners = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
@@ -117,7 +132,7 @@ if (cmdPages.length === 0) {
 // index itself by the builder).
 const refSet = new Set(extractHrefs(rootHtml, RE_REF_HREF));
 refSet.add('commandindex.html');
-const refCache = new Map(); // name -> body (latin1)
+const refCache = new Map([['commandindex.html', Buffer.from(cmdHtml, 'latin1')]]);
 const failedRefs = [];
 let grew = true;
 while (grew) {
@@ -125,7 +140,9 @@ while (grew) {
   const todo = [...refSet].filter(n => !refCache.has(n));
   await pool(todo, async name => {
     try {
-      refCache.set(name, await fetchPage(base + 'reference/' + name));
+      const body = await fetchPage(base + 'reference/' + name);
+      validateReferencePage(body, name);
+      refCache.set(name, body);
     } catch (e) {
       if (/: HTTP (404|410)$/.test(e.message)) refCache.set(name, null); // documented missing-link statuses
       else { failedRefs.push(e.message); refCache.set(name, null); }
@@ -147,9 +164,7 @@ if (failedRefs.length) {
   for (const f of failedRefs.slice(0, 20)) console.error('  ' + f);
   process.exit(1);
 }
-const sortedRef = [...refSet].sort();
-
-console.log(`discovered ${cmdPages.length} command pages, ${sortedRef.length} reference pages`);
+console.log(`discovered ${cmdPages.length} command pages, ${refSet.size} reference pages`);
 
 // Build beside the destination so a failed refresh cannot damage the last mirror.
 mkdirSync(dirname(target), { recursive: true });

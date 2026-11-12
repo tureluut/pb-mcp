@@ -3,6 +3,7 @@
 ; pbmcp.exe on Windows, pbmcp on Linux).
 ;
 ;   pbmcp                serve MCP over stdio
+;   pbmcp --help / -h    show command-line usage
 ;   pbmcp version        build + environment report (server/protocol/
 ;   pbmcp --version      PureBasic/docs versions), exit 0 (0.3.3)
 ;   pbmcp scan <html>    parse one command page as JSON
@@ -150,7 +151,18 @@ EndProcedure
 
 Define arg$ = ProgramParameter(0)
 Define httpPort.Integer, httpError.String, httpAuthPath.String, httpAllowCompiler.Integer
-If arg$ = "scan"
+If arg$ = "--help" Or arg$ = "-h"
+  WriteLine("Usage: " + #BinName$ + " [command]")
+  WriteLine("  (no arguments)       Serve MCP over stdio")
+  WriteLine("  --help, -h           Show this help")
+  WriteLine("  version, --version, -v  Report server, compiler and documentation versions")
+  WriteLine("  test <file.jsonl>    Replay an MCP session; a bare filename is also accepted")
+  WriteLine("  scan <html> [<library> <relfile>]  Parse one command page")
+  WriteLine("  scan-batch <manifest.json>        Parse command pages in manifest order")
+  WriteLine("  http --auth-file <path> [--port N] [--allow-compiler-tools]")
+  WriteLine("    Bind 127.0.0.1 only; port 1-65000 (default 6817). Bearer authentication required.")
+  WriteLine("    Documentation tools only unless --allow-compiler-tools is supplied.")
+ElseIf arg$ = "scan"
   RunScanMode()
 ElseIf arg$ = "scan-batch"
   RunScanBatchMode()

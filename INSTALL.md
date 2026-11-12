@@ -19,6 +19,7 @@ versions) at any time:
     pbmcp[.exe] version            CLI report, exit 0
 
 or ask the agent to call its `pb_version` tool once connected.
+Use `pbmcp[.exe] --help` (or `-h`) for command-line usage, including HTTP options.
 Source builds also report their Git revision. The `-dirty` suffix includes
 tracked changes made while generating the embedded docs index; `unknown` means
 the build had no Git metadata.

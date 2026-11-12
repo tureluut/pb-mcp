@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
@@ -12,6 +12,19 @@ const env = { ...process.env, PUREBASIC_MCP_NO_METRICS: '1', PBMCP_DOCS_TIMING: 
   PUREBASIC_MCP_INDEX: join(root, 'test', 'fixtures', 'docs-index.json') };
 const request = (id, method = 'ping', params) => ({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) });
 const initParams = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'protocol-test', version: '0' } };
+let helpText;
+for (const flag of ['--help', '-h']) {
+  const result = spawnSync(exe, [flag], { cwd: root, encoding: 'utf8', timeout: 5000, windowsHide: true,
+    env: { ...env, PBMCP_PRELOAD: '1', PUREBASIC_MCP_INDEX: join(scratch, 'missing-index.json') } });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  assert.equal(result.stderr, '');
+  for (const command of ['stdio', '--help, -h', 'version, --version, -v', 'test <file.jsonl>',
+    'scan <html>', 'scan-batch <manifest.json>', 'http --auth-file <path>', '--port N', '--allow-compiler-tools', '127.0.0.1']) {
+    assert.ok(result.stdout.includes(command), result.stdout);
+  }
+  if (helpText) assert.equal(result.stdout, helpText);
+  helpText = result.stdout;
+}
 function session(messages, fileMode = false) {
   return rawSession(messages.map(JSON.stringify).join('\n') + '\n', fileMode);
 }
@@ -229,6 +242,55 @@ for (const fileMode of [false, true]) {
 }
 assert.equal(session([request(1, 'tools/call', { name: 'missing', arguments: { unexpected: true } })])[0].error.message,
   'Tool missing not found');
+
+const integerProject = join(scratch, 'integer-project');
+mkdirSync(integerProject);
+const integerSource = join(integerProject, 'main.pb');
+writeFileSync(integerSource, '\uFEFFEnableExplicit\n');
+for (const fileMode of [false, true]) {
+  const cases = [
+    ...['1.0000000000000001', '1.999999999999999999', '25.0000000000000001', '1e-5000', '1e100'].map(token =>
+      ['pb_docs_search', 'limit', token, false]),
+    ...['1000.0000000000000001', '60000.0000000000000001', '1e100'].map(token =>
+      ['pb_run', 'timeoutMs', token, false]),
+    ...['2.0', '2e0', '20e-1', '0.2e1'].map(token => ['pb_docs_search', 'limit', token, true]),
+    ...['1000.0', '1e3'].map(token => ['pb_run', 'timeoutMs', token, true]),
+  ];
+  const calls = cases.map(([name, key, token], id) => JSON.stringify(request(id, 'tools/call', {
+    name, arguments: { ...validArgs[name], ...(name === 'pb_run' ? { file: integerSource, projectRoot: integerProject } : {}), [key]: '__integer__' },
+  })).replace('"__integer__"', token));
+  const replies = rawSession('[' + calls.join(',') + ']\n' + JSON.stringify(request('after-integer-args')) + '\n', fileMode);
+  const responses = replies.find(Array.isArray);
+  assert.equal(responses.length, cases.length);
+  cases.forEach(([name, key, token, valid], id) => {
+    assert.equal(responses[id].id, id);
+    if (valid) assert.equal(responses[id].result?.isError, false, JSON.stringify(responses[id]));
+    else {
+      assert.equal(responses[id].error?.code, -32602, token);
+      assert.equal(responses[id].error.message, `Invalid arguments for tool ${name}: Expected integer, received ${token} at ${key}`);
+    }
+  });
+  assert.deepEqual(replies.find(reply => reply.id === 'after-integer-args'),
+    { jsonrpc: '2.0', id: 'after-integer-args', result: {} });
+
+  const fractional = '1.0000000000000001';
+  const duplicates = [
+    `{"query":"window","limit":${fractional},"limit":2}`,
+    `{"query":"window","limit":2,"limit":${fractional}}`,
+    `{"query":"window","l\\u0069mit":${fractional}}`,
+    `{"query":"window","limit":2,"nested":{"limit":${fractional}}}`,
+  ];
+  const duplicateReplies = rawSession(duplicates.map((args, id) =>
+    `{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"pb_docs_search","arguments":${args}}}`
+  ).join('\n') + '\n', fileMode);
+  assert.equal(duplicateReplies[0].result?.isError, false);
+  for (const response of duplicateReplies.slice(1, 3)) assert.match(response.error?.message, /Expected integer, received 1\.0000000000000001 at limit/);
+  assert.match(duplicateReplies[3].error?.message, /Unknown argument at nested/);
+  for (const params of [
+    `"params":{"name":"pb_docs_search","arguments":{"limit":${fractional}},"arguments":{"query":"window","limit":2}}`,
+    `"params":{"name":"pb_docs_search","arguments":{"limit":${fractional}}},"params":{"name":"pb_docs_search","arguments":{"query":"window","limit":2}}`,
+  ]) assert.equal(rawSession(`{"jsonrpc":"2.0","id":1,"method":"tools/call",${params}}\n`, fileMode)[0].result?.isError, false);
+}
 
 const frameLimit = 1024 * 1024;
 const ping = JSON.stringify(request('boundary'));

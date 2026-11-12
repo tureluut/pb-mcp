@@ -8,6 +8,7 @@ EnableExplicit
 
 Declare ToolList(IdValue.i)
 Declare ToolDispatch(IdValue.i, Params.i)
+Declare.i JsonIdInteger(Token$, *number.Quad)
 
 #PROTOCOL_VERSION$ = "2025-03-26"
 #HTTP_PROTOCOL_VERSION$ = "2025-11-25"
@@ -22,6 +23,7 @@ Global gBatchActive.i = #False
 Global gBatchResponses$ = ""
 Global gActiveRequestId$ = ""
 Global gRequestCancelled.i
+Global NewMap gNumericArgTokens.s()
 
 Procedure.s RequestIdKey(Value.i)
   If JSONType(Value) = #PB_JSON_String : ProcedureReturn "s:" + GetJSONString(Value) : EndIf
@@ -175,11 +177,11 @@ Procedure.s ValidateIntArg(Args.i, Key$, MinV.i, MaxV.i, *outVal.Integer)
   If JSONType(m) <> #PB_JSON_Number
     ProcedureReturn "Expected number, received " + JsonTypeName(m) + " at " + Key$
   EndIf
-  Protected d.d = GetJSONDouble(m)
-  If d <> Int(d)
-    ProcedureReturn "Expected integer, received " + StrD(d) + " at " + Key$
+  Protected number.q
+  If Not JsonIdInteger(gNumericArgTokens(Key$), @number)
+    ProcedureReturn "Expected integer, received " + gNumericArgTokens(Key$) + " at " + Key$
   EndIf
-  Protected v.i = Int(d)
+  Protected v.i = number
   If v < MinV
     ProcedureReturn "Number must be greater than or equal to " + Str(MinV) + " at " + Key$
   EndIf
@@ -201,13 +203,14 @@ EndProcedure
 ; ---------------------------------------------------------------------------
 #MAX_JSON_DEPTH = 128
 
-; Guard the native parser and retain numeric IDs before floating-point rounding.
+; Guard the native parser and retain integer tokens before floating-point rounding.
 Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
   If JsonHasNul(Text$) : ProcedureReturn "NUL characters are not supported in JSON strings" : EndIf
   Protected i.i = 1, length.i = Len(Text$), c.i, start.i, real.i, limit$
   Protected depth.i, requestDepth.i, request.i, idStart.i, key$, keyPos.i
   Protected paramsStart.i, paramsDepth.i, cancelStart.i, keyJson.i, code.i, low.i
   Protected errorStart.i, errorDepth.i, codeStart.i
+  Protected argsStart.i, argsDepth.i, argStart.i, argKey$
   *integerOverflow\i = #False
   While i <= length
     c = PeekU(@Text$ + (i - 1) * SizeOf(Character))
@@ -235,7 +238,7 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
           Break
         EndIf
       Wend
-      If depth = requestDepth Or (paramsDepth > 0 And depth = paramsDepth) Or (errorDepth > 0 And depth = errorDepth)
+      If depth = requestDepth Or (paramsDepth > 0 And depth = paramsDepth) Or (errorDepth > 0 And depth = errorDepth) Or (argsDepth > 0 And depth = argsDepth)
         key$ = Mid(Text$, start + 1, i - start - 2)
         If FindString(key$, "\")
           keyJson = ParseJSON(#PB_Any, Mid(Text$, start, i - start))
@@ -244,7 +247,7 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
             FreeJSON(keyJson)
           EndIf
         EndIf
-        If (depth = requestDepth And (key$ = "id" Or key$ = "params" Or key$ = "error")) Or (depth = paramsDepth And key$ = "requestId") Or (depth = errorDepth And key$ = "code")
+        If (depth = requestDepth And (key$ = "id" Or key$ = "params" Or key$ = "error")) Or (depth = paramsDepth And (key$ = "requestId" Or key$ = "arguments")) Or (depth = errorDepth And key$ = "code") Or (depth = argsDepth And (key$ = "limit" Or key$ = "timeoutMs"))
           keyPos = i
           While keyPos <= length And FindString(" " + Chr(9) + Chr(10) + Chr(13), Mid(Text$, keyPos, 1))
             keyPos + 1
@@ -260,12 +263,22 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
             ElseIf depth = requestDepth And key$ = "params"
               paramsStart = keyPos : paramsDepth = 0 : cancelStart = 0
               DeleteMapElement(NumericIds(), "cancel" + Str(request))
+              argsStart = 0 : argsDepth = 0 : argStart = 0
+              DeleteMapElement(NumericIds(), "limit" + Str(request))
+              DeleteMapElement(NumericIds(), "timeoutMs" + Str(request))
             ElseIf depth = requestDepth And key$ = "error"
               errorStart = keyPos : errorDepth = 0 : codeStart = 0
               DeleteMapElement(NumericIds(), "errorCode" + Str(request))
             ElseIf depth = errorDepth And key$ = "code"
               codeStart = keyPos
               DeleteMapElement(NumericIds(), "errorCode" + Str(request))
+            ElseIf depth = paramsDepth And key$ = "arguments"
+              argsStart = keyPos : argsDepth = 0 : argStart = 0
+              DeleteMapElement(NumericIds(), "limit" + Str(request))
+              DeleteMapElement(NumericIds(), "timeoutMs" + Str(request))
+            ElseIf depth = argsDepth
+              argStart = keyPos : argKey$ = key$
+              DeleteMapElement(NumericIds(), argKey$ + Str(request))
             Else
               cancelStart = keyPos
               DeleteMapElement(NumericIds(), "cancel" + Str(request))
@@ -300,16 +313,21 @@ Procedure.s JsonPreflight(Text$, Map NumericIds.s(), *integerOverflow.Integer)
       If codeStart = start Or (codeStart = start - 1 And limit$ = "9223372036854775808")
         NumericIds("errorCode" + Str(request)) = Mid(Text$, codeStart, i - codeStart)
       EndIf
+      If argStart = start Or (argStart = start - 1 And limit$ = "9223372036854775808")
+        NumericIds(argKey$ + Str(request)) = Mid(Text$, argStart, i - argStart)
+      EndIf
     Else
       If c = 123 Or c = 91
         If depth = 0 : requestDepth = 1 + Bool(c = 91) : EndIf
         depth + 1
         If i = paramsStart And c = 123 : paramsDepth = depth : EndIf
         If i = errorStart And c = 123 : errorDepth = depth : EndIf
+        If i = argsStart And c = 123 : argsDepth = depth : EndIf
         If depth > #MAX_JSON_DEPTH : ProcedureReturn "JSON nesting exceeds " + Str(#MAX_JSON_DEPTH) + " levels" : EndIf
       ElseIf c = 125 Or c = 93
         If depth = paramsDepth : paramsDepth = 0 : EndIf
         If depth = errorDepth : errorDepth = 0 : EndIf
+        If depth = argsDepth : argsDepth = 0 : EndIf
         depth - 1
       ElseIf c = 44 And depth = 1 And requestDepth = 2
         request + 1
@@ -372,7 +390,7 @@ Procedure HandleCancellation(Root.i, NumericId$)
   If gActiveRequestId$ <> "" And key$ = gActiveRequestId$ : gRequestCancelled = #True : EndIf
 EndProcedure
 
-Procedure HandleRequest(Root.i, NumericId$, CancelId$ = "", Busy.i = #False)
+Procedure HandleRequest(Root.i, NumericId$, CancelId$ = "", Busy.i = #False, LimitToken$ = "", TimeoutToken$ = "")
   If JSONType(Root) <> #PB_JSON_Object
     SendError(0, -32600, "Invalid Request")
     ProcedureReturn
@@ -463,6 +481,9 @@ Procedure HandleRequest(Root.i, NumericId$, CancelId$ = "", Busy.i = #False)
     Case "tools/call"
       If Not isNotify
         gActiveRequestId$ = RequestIdKey(idM) : gRequestCancelled = #False
+        ; Control requests never replace the active tool's argument tokens.
+        gNumericArgTokens("limit") = LimitToken$
+        gNumericArgTokens("timeoutMs") = TimeoutToken$
         ToolDispatch(idM, params)
         gActiveRequestId$ = "" : gRequestCancelled = #False
       EndIf
@@ -549,13 +570,13 @@ Procedure HandleLine(Raw$, ControlOnly.i = #False)
     gBatchActive = #True
     gBatchResponses$ = ""
     For i = 0 To JSONArraySize(root) - 1
-      HandleRequest(GetJSONElement(root, i), numericIds(Str(i)), numericIds("cancel" + Str(i)), busy)
+      HandleRequest(GetJSONElement(root, i), numericIds(Str(i)), numericIds("cancel" + Str(i)), busy, numericIds("limit" + Str(i)), numericIds("timeoutMs" + Str(i)))
     Next
     If gBatchResponses$ <> "" : WriteLine("[" + gBatchResponses$ + "]") : EndIf
     gBatchResponses$ = previousResponses$
     gBatchActive = previousBatch
   Else
-    HandleRequest(root, numericIds("0"), numericIds("cancel0"), busy)
+    HandleRequest(root, numericIds("0"), numericIds("cancel0"), busy, numericIds("limit0"), numericIds("timeoutMs0"))
   EndIf
   FreeJSON(json)
 EndProcedure

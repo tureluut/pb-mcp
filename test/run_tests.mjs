@@ -515,7 +515,7 @@ console.log("\n[4] pb_check");
   const bad = t(4).split("\n");
   check("bad.pb: 'ERRORS (1):' header", bad[0] === "ERRORS (1):", bad[0]);
   check("bad.pb: EnableExplicit hint with the actual name",
-    bad[1] === "Hint: EnableExplicit is on — declare it first, e.g. `Define x.i` (or `.s` for a string).", bad[1]);
+    bad[1] === "Hint: EnableExplicit is on — declare it first, e.g. `Define x`.", bad[1]);
   check("bad.pb: 'Line 3: With 'EnableExplicit', variables have to be declared: x'",
     bad[2] === "Line 3: With 'EnableExplicit', variables have to be declared: x", bad[2]);
 
@@ -896,7 +896,8 @@ console.log("\n[11] preload, parent paths, and index discovery regressions");
 // ===========================================================================
 try {
   console.log(execFileSync(process.execPath, [join(testDir, "regressions.mjs")], {
-    cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 90000,
+    // 1,200 native process launches can exceed 90 seconds on Windows.
+    cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 180000,
   }).trim());
   check("regressions pass", true);
 } catch (error) {
@@ -904,10 +905,10 @@ try {
 }
 
 console.log("\n[12] compiler workflow, stdio lifecycle, and crawler regressions");
-for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "credentials.mjs", "target_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
+for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "credentials.mjs", "target_test.mjs", "scratch_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
   try {
     console.log(execFileSync(process.execPath, [join(testDir, test)], {
-      cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 60000, windowsHide: true,
+      cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: test === "metrics.mjs" ? 90000 : 60000, windowsHide: true,
     }).trim());
     check(test + " passes", true);
   } catch (error) {

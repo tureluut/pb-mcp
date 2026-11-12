@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { makeScratch } from './scratch.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const win = process.platform === 'win32';
-const tempRoot = resolve(tmpdir());
-const scratch = resolve(mkdtempSync(join(tempRoot, 'pbmcp-build-')));
-const insideTemp = relative(tempRoot, scratch);
-assert.ok(insideTemp && !insideTemp.startsWith('..') && !insideTemp.startsWith(sep));
+const scratch = makeScratch('build');
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', windowsHide: true, ...options });
@@ -18,7 +15,7 @@ function run(command, args, options = {}) {
   return result;
 }
 
-try {
+{
   mkdirSync(join(scratch, 'tools'), { recursive: true });
   mkdirSync(join(scratch, 'src'));
   mkdirSync(join(scratch, 'test'));
@@ -229,7 +226,4 @@ try {
     assert.equal(readFileSync(testTarget, 'utf8'), defaultTarget);
     console.log('Windows build.cmd tests passed (check, default/absolute/relative output, PBMCP_EXE, compiler/index/test failures)');
   }
-} finally {
-  assert.ok(basename(scratch).startsWith('pbmcp-build-') && dirname(scratch) === tempRoot);
-  rmSync(scratch, { recursive: true, force: true });
 }

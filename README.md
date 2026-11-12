@@ -237,6 +237,11 @@ index builds plus fixture-based cache validation, with a separate deadline
 that covers their compiler and extraction subprocesses.
 Test runs use separate temporary directories so overlapping local checks do not
 overwrite each other's fixtures or session files.
+Successful test processes remove their diagnostic directories. On a failed exit,
+remaining diagnostic files are retained and their directory is printed on stderr;
+this also works for failed child suites inside the acceptance runner. Runtime
+workspaces are still cleaned up. Remove retained diagnostics after investigating.
+Run `node test/scratch_test.mjs` to verify this cleanup and retention behavior.
 
 For releases using the documented HTTPS gateway, also run the stock Caddy
 integration locally. Point `CADDY_EXE` at an installed Caddy executable and
@@ -401,6 +406,7 @@ shape under `"mcpServers"`. On Linux the command is e.g.
 (`pbmcp.exe` below; on Linux the binary is `pbmcp`)
 
     pbmcp.exe                                      serve MCP over stdio (default)
+    pbmcp.exe --help                               command-line usage (also `-h`)
     pbmcp.exe version                              server/protocol/PureBasic/docs-index versions (also `--version`, `-v`)
     pbmcp.exe scan <html> [<library> <relfile>]    parse one command page as JSON (test utility)
     pbmcp.exe scan-batch <manifest.json>           parse command pages in one process
@@ -425,6 +431,9 @@ error `-32600` and a null ID.
 Numeric request IDs must have an exact integer value in that range. Decimal
 and exponent forms such as `1.0` and `1e3` are normalized without floating-point
 rounding; fractional and out-of-range IDs receive `-32600` with a null ID.
+Integer tool arguments (`limit` and `timeoutMs`) are also checked before
+floating-point rounding. Exact integer forms such as `2.0` and `1e3` remain
+valid within each argument's bounds; fractional values return `-32602`.
 Request lines, including replay files, are limited to 1 MiB (1,048,576 bytes before the LF).
 An oversized line receives error `-32600` with a null ID and is discarded
 through its next LF; subsequent requests are processed normally.
@@ -512,6 +521,9 @@ reference. It is not used by the automatic source build:
   previous mirror or index, including HTTP 200 error pages with no command links.
   Command-page titles must match their command filenames; HTTP 200 maintenance
   pages fail the refresh before the previous mirror is replaced.
+  Reference pages require the manual's matching title and centered heading;
+  the reference index requires its manual title and navigation links. Unexpected
+  page layouts fail the refresh and preserve the previous mirror.
 - An optional `referenceText` map stores cleaned reference bodies once per file;
   keyword and constant aliases share those bodies. HTML decoration is removed,
   code examples retain line breaks/indentation, and `pb_command` caps the answer

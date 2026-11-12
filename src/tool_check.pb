@@ -1265,8 +1265,8 @@ Procedure.i ReadCheckSource(File$, *Source.String)
   ProcedureReturn lines
 EndProcedure
 
-; sourceLineAtNorm: 1-based line over an ALREADY CRLF-normalized text (lone
-; \r stays in-line, as before) - StringField only. The caller normalizes
+; sourceLineAtNorm: 1-based line over ALREADY CR/LF-normalized text.
+; StringField only. The caller normalizes
 ; once; the old SourceLineAt re-normalized the whole file per call.
 Procedure.s SourceLineAtNorm(Text$, Line.i)
   If Line < 1 : ProcedureReturn "" : EndIf
@@ -1340,6 +1340,8 @@ EndProcedure
 ; buildHints: priority order undeclared -> const-type -> source lints (dim-as,
 ; bad-comment, vb-sub) -> unknown-command bucket; deduplicated by pattern,
 ; capped at 2.
+Declare.s BpStripLine(Line$)
+
 Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hints$())
   ClearList(Hints$())
   If ListSize(Errors()) = 0 : ProcedureReturn : EndIf
@@ -1352,7 +1354,7 @@ Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hin
       Protected name$ = StringField(Trim(ReplaceString(cap$, ",", " ")), 1, " ")
       If name$ <> ""
         AddElement(Hints$())
-        Hints$() = "Hint: EnableExplicit is on — declare it first, e.g. `Define " + name$ + ".i` (or `.s` for a string)."
+        Hints$() = "Hint: EnableExplicit is on — declare it first, e.g. `Define " + name$ + "`."
         Break
       EndIf
     EndIf
@@ -1378,15 +1380,17 @@ Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hin
 
   ; 2-4. source-line lint at the reported error positions
   If SourceText$ <> ""
-    ; normalize CRLF once for the whole loop (lone CR stays in-line, as before)
+    ; Normalize line endings once for the whole loop.
     Protected normText$ = ReplaceString(SourceText$, Chr(13) + Chr(10), Chr(10))
+    normText$ = ReplaceString(normText$, Chr(13), Chr(10))
     Protected dimAs.i = #False, badComment.i = #False, vbSub.i = #False, procDollar.i = #False
     ForEach Errors()
       If Errors()\file <> "" : Continue : EndIf
       Protected src$ = SourceLineAtNorm(normText$, Errors()\line)
       If src$ = "" : Continue : EndIf
-      If Not dimAs And MatchRegularExpression(gHintDimAs, src$) : dimAs = #True : EndIf
       If Not badComment And MatchRegularExpression(gHintBadComment, src$) : badComment = #True : EndIf
+      src$ = BpStripLine(src$)
+      If Not dimAs And MatchRegularExpression(gHintDimAs, src$) : dimAs = #True : EndIf
       If Not vbSub And MatchRegularExpression(gHintVbSub, src$) : vbSub = #True : EndIf
       If Not procDollar And MatchRegularExpression(gLintProcDollar, src$) : procDollar = #True : EndIf
       If dimAs And badComment And vbSub And procDollar : Break : EndIf

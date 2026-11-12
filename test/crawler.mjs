@@ -1,25 +1,25 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const crawler = join(root, 'tools', 'fetch-online-docs.mjs');
-const tempRoot = resolve(tmpdir());
 const scratch = makeScratch('crawler');
-const scratchRelative = relative(tempRoot, scratch);
-const scratchInsideTemp = scratchRelative !== '' && !scratchRelative.startsWith('..') && !isAbsolute(scratchRelative);
 let mode = 'missing';
 let transientAttempts = 0;
 let raceTarget;
+let referenceResponse;
+function referencePage(title, content = 'reference documentation') {
+  return `<html><head><title>${title}</title></head><body><p align="center"><b><font size="5">${title}</font></b></p>${content}</body></html>`;
+}
 const server = createServer((req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname;
   if (path === '/') {
-    const ref = mode === 'server' ? 'broken' : mode === 'transient' ? 'transient' : mode === 'reset' ? 'reset' : 'gone';
+    const ref = mode === 'server' ? 'broken' : mode === 'transient' ? 'transient' : mode === 'reset' ? 'reset' : mode === 'manual-index' ? 'reference' : 'gone';
     res.end(`<a href="reference/${ref}.html">ref</a><a href="reference/ok.html">ok</a>`);
   } else if (path === '/reference/commandindex.html') {
     res.end(mode === 'empty-index' ? '<html>Maintenance</html>' : '<a href="../lib/cmd.html">command</a>');
@@ -31,9 +31,11 @@ const server = createServer((req, res) => {
     req.socket.destroy();
   } else if (path === '/reference/transient.html') {
     if (++transientAttempts === 1) res.writeHead(503).end('try again');
-    else res.end('<html>recovered</html>');
+    else res.end(referencePage('Recovered'));
   } else if (path === '/reference/ok.html') {
-    res.end('<html>ok</html>');
+    res.end(referenceResponse ?? referencePage('Valid reference'));
+  } else if (path === '/reference/reference.html') {
+    res.end('<html><head><title>Pure Basic Reference Manual</title></head><body><a href="ok.html">Valid reference</a></body></html>');
   } else if (path === '/lib/cmd.html' && mode === 'command-failure') {
     res.writeHead(500).end('broken');
   } else if (path === '/lib/cmd.html' && mode === 'command-bad-page') {
@@ -189,6 +191,34 @@ try {
   assert.match(badPage.stderr, /lib\/cmd\.html: expected command page title/);
   assert.equal(readFileSync(join(badCommandPage, 'manifest.json'), 'utf8'), previousManifest, 'HTTP 200 error page replaced the old manifest');
   assert.equal(readFileSync(join(badCommandPage, 'previous.html'), 'utf8'), 'previous mirror', 'HTTP 200 error page replaced the old mirror');
+
+  mode = 'manual-index';
+  const manualIndex = join(scratch, 'manual-index');
+  const manual = await crawl(manualIndex);
+  assert.equal(manual.code, 0, manual.stdout + manual.stderr);
+  assert.match(readFileSync(join(manualIndex, 'reference', 'reference.html'), 'utf8'), /Pure Basic Reference Manual/);
+  assert.equal(JSON.parse(readFileSync(join(manualIndex, 'manifest.json'), 'utf8')).referencePages, 3);
+
+  mode = 'missing';
+  for (const [name, page] of [
+    ['maintenance', '<html><head><title>Maintenance</title></head><body>Temporarily unavailable</body></html>'],
+    ['empty', '<html><head><title>Valid reference</title></head><body></body></html>'],
+    ['titleless', referencePage('Valid reference').replace(/<title>.*?<\/title>/, '')],
+    ['mismatched', referencePage('Valid reference').replace('size="5">Valid reference', 'size="5">Wrong heading')],
+  ]) {
+    referenceResponse = page;
+    const target = join(scratch, 'reference-' + name);
+    mkdirSync(join(target, 'reference'), { recursive: true });
+    writeFileSync(join(target, 'manifest.json'), previousManifest);
+    const previousPage = referencePage('Previous reference');
+    writeFileSync(join(target, 'reference', 'ok.html'), previousPage);
+    const result = await crawl(target);
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /reference\/ok\.html: expected PureBasic reference page title and heading/);
+    assert.equal(readFileSync(join(target, 'manifest.json'), 'utf8'), previousManifest, 'bad reference replaced the manifest');
+    assert.equal(readFileSync(join(target, 'reference', 'ok.html'), 'utf8'), previousPage, 'bad reference replaced the old page');
+  }
+  referenceResponse = undefined;
   mode = 'missing';
   for (const failRestore of [false, true]) {
     const target = join(scratch, failRestore ? 'rollback-failure' : 'publish-failure');
@@ -220,9 +250,7 @@ require('node:module').syncBuiltinESMExports();
       assert.equal(readFileSync(join(target, 'previous.html'), 'utf8'), 'previous mirror', 'failed publication did not restore the old mirror');
     }
   }
-  console.log('crawler tests passed (destination protection, 404/410, retries, bad-page rejection, failed-refresh preservation, stale-page cleanup)');
+  console.log('crawler tests passed (destination protection, 404/410, retries, command/reference validation, manual index, failed-refresh preservation, stale-page cleanup)');
 } finally {
   await new Promise(resolve => server.close(resolve));
-  assert.ok(scratchInsideTemp, `refusing recursive cleanup outside tmpdir: ${scratch}`);
-  rmSync(scratch, { recursive: true, force: true });
 }
