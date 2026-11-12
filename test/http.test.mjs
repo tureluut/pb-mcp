@@ -112,7 +112,7 @@ async function startServer(t, port = undefined, { compilerTools = false, credent
   return { child, port, root, credentials, token: credentials.clients[0].token, tokenB: credentials.clients[1]?.token, get stdout() { return stdout; }, get stderr() { return stderr; } };
 }
 
-function post(port, value, headers = {}) {
+function post(port, value, headers = {}, onSent = undefined) {
   const body = typeof value === "string" ? value : JSON.stringify(value);
   const requestHeaders = { "Content-Type": "application/json", Accept: ACCEPT, Authorization: `Bearer ${authByPort.get(port) ?? ""}`, ...headers };
   if (requestHeaders.Authorization === null) delete requestHeaders.Authorization;
@@ -126,7 +126,7 @@ function post(port, value, headers = {}) {
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
     });
     req.on("error", reject);
-    req.end(body);
+    req.end(body, onSent);
   });
 }
 
@@ -854,6 +854,46 @@ test("http-integration: identical ids across clients stay isolated; disconnect i
     assert.match(survivor.text, /client-alpha/);
     assert.doesNotMatch(survivor.text, /client-beta/);
     assert.equal(server.stdout, "", "no response leakage to stdout");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("http-integration: cancellation is acknowledged after the active tool finishes", { concurrency: false }, async (t) => {
+  const server = await startServer(t, undefined, { compilerTools: true });
+  const root = scratch("pb-http-cancel-");
+  try {
+    const started = join(root, "started.marker");
+    const release = join(root, "release.marker");
+    const entry = put(root, "main.pb", "\uFEFF" + [
+      "EnableExplicit",
+      "If OpenConsole() = 0 : End 1 : EndIf",
+      "If CreateFile(0, ProgramParameter(0)) = 0 : End 2 : EndIf",
+      "CloseFile(0)",
+      "Define started.i = ElapsedMilliseconds()",
+      "While FileSize(ProgramParameter(1)) = -1",
+      "  If ElapsedMilliseconds() - started >= 5000 : End 3 : EndIf",
+      "  Delay(10)",
+      "Wend",
+      'PrintN("completed after HTTP cancellation")',
+      "CloseConsole()",
+      "",
+    ].join("\n"));
+    const running = toolsCall(server.port, "active", "pb_run", { file: entry, args: [started, release], timeoutMs: 10000 });
+    const deadline = Date.now() + 10000;
+    while (!existsSync(started) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(started), "program started before cancellation was sent");
+    let cancellation;
+    await new Promise((resolve, reject) => {
+      cancellation = post(server.port, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "active" } }, VERSION_HEADER, resolve);
+      cancellation.catch(reject);
+    });
+    // Release only after the cancellation request has been written to its socket.
+    writeFileSync(release, "finish");
+    const [completed, acknowledged] = await Promise.all([running, cancellation]);
+    assert.equal(completed.result.isError, false, completed.text);
+    assert.match(completed.text, /completed after HTTP cancellation/);
+    assert.equal(acknowledged.status, 202);
+    assert.equal(acknowledged.body, "");
+    assert.equal(server.stdout, "", "HTTP responses never appear on stdout");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

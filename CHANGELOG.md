@@ -4,6 +4,10 @@
 
 ### Added
 
+- A local HTTP regression verifies that cancellation notifications are
+  acknowledged after the active tool finishes without stopping its program.
+- Explicit HTTP cancellation limits in the README and installation guide;
+  active compiler/program cancellation requires stdio.
 - Both compiler tools enable the thread-safe runtime (`/THREAD` on Windows,
   `--thread` on Linux), with a regression that requires `#PB_Compiler_Thread`.
 - Distribution builds require local Caddy HTTPS gateway verification and fail
@@ -154,6 +158,8 @@
 
 ### Fixed
 
+- Acceptance-suite timeout cleanup checks scan the server's runtime temporary
+  directory, with a deliberate-leftover regression proving the scan detects it.
 - Long reference-page search results, including the `(reference)` suffix, fit
   the shared 128-character `pb_command` schema and validation limit.
 - Windows UNC staging validates share descendants without querying bare share

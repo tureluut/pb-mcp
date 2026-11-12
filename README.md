@@ -184,6 +184,9 @@ interpretation; the root only selects what gets staged:
 - **Serialized execution** — tool calls run one at a time on the main
   thread; a long compile/run delays all HTTP servicing until it finishes.
   Network receive/send bounds are 10 seconds, not an execution deadline.
+- **Cancellation** — HTTP cancellation notifications receive `202` after
+  the active tool finishes and do not stop its compiler or program. Use stdio
+  when active tool cancellation is required.
 - **Bounded framing** — 16 connections, 16 KiB headers, 1 MiB body,
   keepalive/chunked/HTTP/2 unsupported (rejected without dispatch).
 - **Input validation** — HTTP applies the same strict UTF-8, NUL, Unicode,
@@ -359,8 +362,8 @@ process group (for example, with `setsid`) and may outlive the call. Final outpu
 reads are bounded so an escaped writer cannot keep draining indefinitely.
 Compiler and program stdin is a separate closed pipe (EOF).
 
-Compiler tools process one call at a time while continuing to receive control
-messages. Pings, including batches containing only pings and cancellation
+Over stdio, compiler tools process one call at a time while continuing to
+receive control messages. Pings, including batches containing only pings and cancellation
 notifications, can be answered before an earlier tool call finishes. Send an
 MCP `notifications/cancelled` notification with the active call's `requestId` to
 stop its compiler or program and contained descendants; the cancelled call

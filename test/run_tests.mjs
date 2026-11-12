@@ -31,7 +31,8 @@
 // while a live server runs on it.
 // ---------------------------------------------------------------------------
 import { spawnSync, spawn, execFileSync } from "node:child_process";
-import { copyFileSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { copyFileSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, rmdirSync, readdirSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dribble } from "./dribble.mjs";
@@ -566,8 +567,12 @@ console.log("\n[5] pb_run: timeout / orphan / cleanup");
     return r.stdout.toLowerCase().includes(name.toLowerCase());
   };
   const pbmcpTempDirs = () => {
-    try { return readdirSync(scratch).filter((d) => d.startsWith("pbmcp-")); } catch { return []; }
+    return readdirSync(tmpdir()).filter((d) => d.startsWith("pbmcp-"));
   };
+  const cleanupProbe = mkdtempSync(join(tmpdir(), "pbmcp-cleanup-probe-"));
+  try {
+    check("temp cleanup scan detects a retained workspace", pbmcpTempDirs().includes(basename(cleanupProbe)));
+  } finally { rmdirSync(cleanupProbe); }
   const tempBefore = pbmcpTempDirs();
   const r = runPb(() => [
     initializeRequest(),

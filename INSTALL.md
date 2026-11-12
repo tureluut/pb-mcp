@@ -223,6 +223,8 @@ queued requests may still time out behind a long-running compile/run (head of
 line blocking), despite the 180-second upstream-header and 200-second gateway
 write limits. These limits do not promise parallel jobs or a strict execution
 wall-clock bound. Backend audit events go to stderr; restrict and rotate them.
+HTTP cancellation notifications receive `202` after the active tool finishes;
+they do not stop its compiler or program. Use stdio for active tool cancellation.
 Gateway access logs are restricted rolling files (10 MiB, five retained) and
 exclude request headers, URI/query and response headers. Do not enable
 `log_credentials` or body logging. Caddy does not need access to the auth file.
