@@ -60,6 +60,97 @@ test("project-staging: cleanup checks are scoped to the suite temp root", { conc
   finally { rmSync(unrelated, { recursive: true, force: true }); }
 });
 
+test("project-safety: UNC normalization and component validation", {
+  skip: process.platform !== "win32" && "Windows UNC path regression",
+}, () => {
+  const source = readFileSync(join(repo, "src/tool_check.pb"), "utf8");
+  const procedure = name => {
+    const match = source.match(new RegExp(`^Procedure\\.[a-z]+ ${name}\\([^]*?^EndProcedure`, "m"));
+    assert.ok(match, `missing production procedure ${name}`);
+    return match[0];
+  };
+  const root = scratch("pb-unc-probe-");
+  const probe = put(root, "probe.pb", '\uFEFF' + String.raw`EnableExplicit
+Global gRequestCancelled.i
+Procedure PollControlMessages() : EndProcedure
+XIncludeFile "${join(repo, "src/config.pb")}"
+Structure ProjectStageT
+  error.s
+EndStructure
+Global probes.i
+Procedure.i ProjectNativeType(Path$, *stage.ProjectStageT)
+  probes + 1
+  Select Path$
+    Case "\\server\share\project", "\\server\share\project\src" : ProcedureReturn 1
+    Case "\\server\share\project\src\main.pb" : ProcedureReturn 0
+    Case "\\server\share\project\link" : ProcedureReturn 3
+  EndSelect
+  *stage\error = "unexpected metadata probe: " + Path$
+  ProcedureReturn -1
+EndProcedure
+${["ProjectNormalizedPath", "ProjectPathWithin", "ProjectIsFilesystemRoot", "ProjectCheckPathComponents"].map(procedure).join("\n")}
+If OpenConsole() = 0 : End 1 : EndIf
+If ResolvePath("\\server\share\project\src\..\main.pb") <> "\\server\share\project\main.pb" : End 2 : EndIf
+If ResolvePath("//server/share/project/./src//../main.pb") <> "\\server\share\project\main.pb" : End 3 : EndIf
+If ResolvePath("\\server\share\..\..\outside") <> "\\server\share\outside" : End 4 : EndIf
+If ProjectPathWithin("\\server\share\project\..\outside\main.pb", "\\server\share\project") : End 5 : EndIf
+If ProjectPathWithin("\\server\share\project-other\main.pb", "\\server\share\project") : End 6 : EndIf
+If Not ProjectIsFilesystemRoot("\\server\share\project\..") : End 7 : EndIf
+Define stage.ProjectStageT
+If Not ProjectCheckPathComponents("\\server\share\project\src\..\src\main.pb", @stage) : PrintN(stage\error) : End 8 : EndIf
+If probes <> 3 : End 9 : EndIf
+stage\error = ""
+If ProjectCheckPathComponents("\\server\share\project\link\main.pb", @stage) : End 10 : EndIf
+If FindString(stage\error, "reparse") = 0 : End 11 : EndIf
+Define malformed$
+Restore InvalidPaths
+Repeat
+  Read.s malformed$
+  If malformed$ = "" : Break : EndIf
+  stage\error = "" : probes = 0
+  If ProjectCheckPathComponents(malformed$, @stage) Or probes <> 0 : PrintN(malformed$) : End 12 : EndIf
+ForEver
+PrintN("UNC paths normalized; only descendants probed; links and malformed paths rejected")
+CloseConsole()
+DataSection
+InvalidPaths:
+Data.s "\\server", "\\server\", "\\\share\project", "\\server\\project", "\\server\.\project", "\\server\..\project", "\\?\C:\project", "\\.\C:\project", ""
+EndDataSection
+`);
+  const result = run(probe);
+  assert.equal(isToolError(result), false, resultText(result));
+  assert.match(resultText(result), /UNC paths normalized; only descendants probed/);
+});
+
+test("project-staging: localhost UNC source keeps includes and runtime writes staged", {
+  skip: process.platform !== "win32" && "Windows UNC integration",
+}, (t) => {
+  const root = scratch("pb-unc-project-");
+  const project = join(root, "project");
+  const file = put(project, "src/main.pb", '\uFEFFEnableExplicit\nXIncludeFile "../shared.pbi"\n' +
+    'If OpenConsole() : PrintN(Str(answer)) : CloseConsole() : EndIf\n' +
+    'Define output.i = CreateFile(#PB_Any, "generated.txt")\nIf output : CloseFile(output) : EndIf\n');
+  put(project, "shared.pbi", "Define answer.i = 42\n");
+  const unc = path => `\\\\localhost\\${parse(path).root[0]}$${path.slice(2)}`;
+  if (!existsSync(unc(file))) {
+    t.skip("The local administrative share is unavailable; deterministic UNC validation was tested separately.");
+    return;
+  }
+  const before = tempDirs();
+  for (const tool of ["pb_check", "pb_run"]) {
+    const result = callTool(tool, { file: unc(project) + "\\src\\..\\src\\main.pb", projectRoot: unc(project) + "\\src\\.." });
+    assert.equal(isToolError(result), false, resultText(result));
+    if (tool === "pb_run") assert.match(resultText(result), /42/);
+  }
+  const outside = put(root, "outside.pb", "EnableExplicit\nEnd\n");
+  const rejected = check(unc(project) + "\\..\\outside.pb", { projectRoot: unc(project) });
+  assert.equal(isToolError(rejected), true, resultText(rejected));
+  assert.match(resultText(rejected), /outside projectRoot/);
+  assert.equal(existsSync(outside), true);
+  assert.equal(existsSync(join(project, "src/generated.txt")), false);
+  assertNoOwnedTemps(before);
+});
+
 test("project-staging: sibling, nested, conditional includes and binary data under Unicode paths", { concurrency: false }, () => {
   const root = scratch("pb-project- ");
   try {

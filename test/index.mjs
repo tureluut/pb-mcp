@@ -124,7 +124,8 @@ writeFileSync(join(referenceDir, 'pbconstants.html'), `<html><body><table>
 <tr><td>#PB_Fixture</td><td><a href="constructs.html">Language constructs</a></td></tr>
 <tr><td>#PB_Window_SystemMenu</td><td><a href="../window/openwindow.html">OpenWindow</a></td></tr>
 </table></body></html>`);
-writeFileSync(join(referenceDir, 'long.html'), '<html><head><title>Long page</title></head><body><p>' + 'Long readable text. '.repeat(2000) + '</p></body></html>');
+const longTitle = 'UserGuide - Compiler directives (for different behavior on different OS)';
+writeFileSync(join(referenceDir, 'long.html'), '<html><head><title>' + longTitle + '</title></head><body><p>' + 'Long readable text. '.repeat(2000) + '</p></body></html>');
 const output = join(scratch, 'index.json');
 function build(binary = exe, nodeArgs = []) {
   return spawnSync(process.execPath, [...nodeArgs, join(root, 'tools', 'build-online-index.mjs'), docs, '--out', output,
@@ -141,24 +142,31 @@ assert.ok(body.includes('Visible overview with café and 🚀.') && body.include
 assert.ok(body.includes('CompilerIf <constant expression>\n  Debug "héllo 🚀"\nCompilerEndIf'), body);
 assert.ok(body.includes('Name Description'), body);
 assert.ok(!/Hidden|<font|&quot;|&lt;/.test(body), body);
-function command(name, file = output) {
+function docsTool(name, args, file = output) {
   const result = spawnSync(exe, [], { env: { ...env, PUREBASIC_MCP_INDEX: file }, cwd: root, windowsHide: true,
     encoding: 'utf8', timeout: 15000, input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name: 'pb_command', arguments: { name } } }) + '\n' });
+      params: { name, arguments: args } }) + '\n' });
   assert.equal(result.status, 0, result.stderr);
   const response = JSON.parse(result.stdout);
   assert.equal(response.result.isError, false, result.stdout);
   return response.result.content[0].text;
 }
+const command = (name, file) => docsTool('pb_command', { name }, file);
 for (const name of ['Language constructs', 'CompilerIf', '#PB_Fixture']) {
   const text = command(name);
   assert.ok(text.includes(body), text);
   assert.ok(!text.includes('fetch the URL'), text);
 }
 assert.ok(command('#PB_Window_SystemMenu').includes('Syntax: Result = OpenWindow('), 'command-target constant alias required a network fetch');
-const long = command('Long page');
+const long = command(longTitle);
 assert.ok(long.includes('truncated') && long.length < 14100 && long.includes('reference/long.html'), long.slice(-200));
+const search = docsTool('pb_docs_search', { query: 'Compiler directives' });
+const displayedName = /^\d+\. (.+?) \[reference\]/m.exec(search)?.[1];
+assert.equal(displayedName, longTitle + ' (reference)');
+assert.equal(command(displayedName), long, 'long search result could not be copied into pb_command');
 const commandCaps = join(scratch, 'command-caps.json');
+writeFileSync(commandCaps, JSON.stringify({ commands: [{ name: 'x'.repeat(128) }], reference: [] }));
+assert.ok(command('x'.repeat(128), commandCaps).startsWith('x'.repeat(128) + '  ['));
 for (const field of ['syntax', 'parameters']) {
   const content = 'x'.repeat(15000) + 'END_MARKER';
   const entry = { name: 'LongCommand', syntax: ['LongCommand()'], [field]: field === 'syntax'

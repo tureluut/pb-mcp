@@ -221,11 +221,12 @@ another build. Check that override before testing so it points at the new binary
 The full suite prints the selected executable and its version, including the
 source revision, before running checks.
 When using the default executable, it stops before testing if that binary's
-known commit differs from the checkout's `HEAD` or its source fingerprint
-differs from the current build inputs, including uncommitted changes. The
-fingerprint covers `src/*.pb`, the embedded docs index, and the shared build
-helper. Older Git builds without a fingerprint must be rebuilt. Explicit
-`PBMCP_EXE` targets remain exempt.
+source fingerprint differs from the current build inputs, including uncommitted
+changes. A matching fingerprint accepts an older Git revision, so committing
+unchanged build inputs does not require a rebuild. The fingerprint covers
+`src/*.pb`, the embedded docs index, and the shared build helper. Older Git
+builds without a fingerprint must be rebuilt; revision checks remain the
+fallback for those builds. Explicit `PBMCP_EXE` targets remain exempt.
 The full suite includes 1,200 startup/shutdown sessions and deliberate timeout
 tests; run it at the acceptance gate below rather than after every small edit.
 

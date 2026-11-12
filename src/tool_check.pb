@@ -854,6 +854,7 @@ EndProcedure
 Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
   Protected path$ = ResolvePath(InputPath$)
   Protected current$ = "", start.i = 1, i.i, component$, kind.i
+  Protected checkRoot.i = #True
   CompilerIf #PB_Compiler_OS = #PB_OS_Linux
     current$ = "/" : start = 2
   CompilerElse
@@ -863,7 +864,7 @@ Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
     ElseIf Left(path$, 2) = "\\"
       Protected serverEnd.i = FindString(path$, "\", 3)
       Protected shareEnd.i
-      If serverEnd = 0
+      If serverEnd <= 3 Or Left(path$, 4) = "\\?\" Or Left(path$, 4) = "\\.\"
         *stage\error = "unsupported or incomplete UNC path: " + path$
         ProcedureReturn #False
       EndIf
@@ -873,13 +874,19 @@ Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
       Else
         current$ = Left(path$, shareEnd - 1) : start = shareEnd + 1
       EndIf
+      If Len(current$) <= serverEnd Or GetFilePart(current$) = "." Or GetFilePart(current$) = ".."
+        *stage\error = "unsupported or incomplete UNC path: " + path$
+        ProcedureReturn #False
+      EndIf
+      ; GetFileAttributes rejects bare shares; validate every descendant instead.
+      checkRoot = #False
     Else
       *stage\error = "path is not an absolute local or UNC path: " + path$
       ProcedureReturn #False
     EndIf
   CompilerEndIf
 
-  If Len(current$) > 0 And Len(current$) < Len(path$)
+  If checkRoot And Len(current$) > 0 And Len(current$) < Len(path$)
     kind = ProjectNativeType(current$, *stage)
     If kind < 0 : ProcedureReturn #False : EndIf
     If kind = 3

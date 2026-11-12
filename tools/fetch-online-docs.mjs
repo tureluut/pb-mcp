@@ -77,7 +77,7 @@ async function fetchPage(url) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return Buffer.from(await res.arrayBuffer());
     } catch (e) {
-      if (attempt === RETRIES) throw new Error(`${url}: ${e.message}`);
+      if (attempt === RETRIES || /^HTTP (?:404|410)$/.test(e.message)) throw new Error(`${url}: ${e.message}`);
       await new Promise(r => setTimeout(r, 800 * attempt));
     }
   }

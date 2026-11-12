@@ -208,8 +208,8 @@ EndProcedure
 ; --- path resolution -------------------------------------------------------
 ; Tool handlers resolve user-supplied paths against the server cwd.
 ; Windows: forward slashes become backslashes, '.' and '..' segments
-; collapse, relative paths anchor at the current directory. UNC paths pass
-; through untouched; drive-relative paths anchor at the specified drive root.
+; collapse, relative paths anchor at the current directory. UNC paths stay
+; beneath their share root; drive-relative paths anchor at the specified drive root.
 ; Linux: leading "/" = absolute, "/" kept, '.'/'..' collapse,
 ; relative paths anchor at the cwd; no drive or UNC logic. Tool-facing
 ; semantics on both OSes: absolute paths in, absolute paths out.
@@ -261,7 +261,12 @@ Procedure.s ResolvePath(P$)
       EndIf
     EndIf
   ElseIf Left(s$, 2) = "\\"
-    ProcedureReturn s$              ; UNC - pass through
+    Protected serverEnd.i = FindString(s$, "\", 3), shareEnd.i
+    If serverEnd = 0 : ProcedureReturn s$ : EndIf
+    shareEnd = FindString(s$, "\", serverEnd + 1)
+    If shareEnd = 0 : ProcedureReturn s$ : EndIf
+    root$ = Left(s$, shareEnd)
+    rest$ = Mid(s$, shareEnd + 1)
   ElseIf Left(s$, 1) = "\"
     root$ = Left(GetCurrentDirectory(), 3)   ; \foo -> <cwd drive>\foo
     rest$ = Mid(s$, 2)

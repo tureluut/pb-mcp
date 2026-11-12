@@ -289,7 +289,7 @@ EndProcedure
 Procedure ToolDocsCommand(IdValue.i, Args.i)
   Protected sOut.String
   Protected name$
-  Protected issue$ = ValidateStrArg(Args, "name", 80, #True, @sOut)
+  Protected issue$ = ValidateStrArg(Args, "name", 128, #True, @sOut)
   name$ = sOut\s
   If issue$ <> ""
     SendInvalidParams(IdValue, "pb_command", issue$)
@@ -390,7 +390,7 @@ Procedure ToolList(IdValue.i)
     "migration guides, UserGuide) to bounded local text and its source URL. Older indexes may need rebuilding for local text. " +
     "Check unfamiliar syntax and flags here; reuse docs already retrieved in this session.",
     #True, -1, -1)
-  AddStrProp(GetJSONMember(schema, "properties"), "name", ~"Exact command name, e.g. \"OpenWindow\" (case-insensitive)", 1, 80)
+  AddStrProp(GetJSONMember(schema, "properties"), "name", ~"Exact command name, e.g. \"OpenWindow\" (case-insensitive)", 1, 128)
   AddRequired(schema, "name")
   FinishSchema(schema)
 

@@ -11,6 +11,7 @@ const crawler = join(root, 'tools', 'fetch-online-docs.mjs');
 const scratch = makeScratch('crawler');
 let mode = 'missing';
 let transientAttempts = 0;
+let missingAttempts = 0;
 let raceTarget;
 let referenceResponse;
 function referencePage(title, content = 'reference documentation') {
@@ -24,6 +25,7 @@ const server = createServer((req, res) => {
   } else if (path === '/reference/commandindex.html') {
     res.end(mode === 'empty-index' ? '<html>Maintenance</html>' : '<a href="../lib/cmd.html">command</a>');
   } else if (path === '/reference/gone.html') {
+    missingAttempts++;
     res.writeHead(mode === 'missing410' ? 410 : 404).end('missing');
   } else if (path === '/reference/broken.html') {
     res.writeHead(503).end('unavailable');
@@ -107,8 +109,10 @@ try {
   writeFileSync(join(tolerated, 'reference', 'gone.html'), 'stale page');
   writeFileSync(join(tolerated, 'oldlib', 'removed.html'), 'obsolete command');
   writeFileSync(join(tolerated, 'manifest.json'), previousManifest);
+  missingAttempts = 0;
   const ok = await crawl(tolerated);
   assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(missingAttempts, 1, 'HTTP 404 reference was retried');
   const manifest = JSON.parse(readFileSync(join(tolerated, 'manifest.json'), 'utf8'));
   assert.equal(manifest.kind, 'online');
   assert.equal(manifest.pages, 4, '404 reference counted as a mirrored page');
@@ -131,8 +135,10 @@ try {
   mkdirSync(join(gone410, 'reference'), { recursive: true });
   writeFileSync(join(gone410, 'reference', 'gone.html'), 'stale page');
   writeFileSync(join(gone410, 'manifest.json'), previousManifest);
+  missingAttempts = 0;
   const tolerated410 = await crawl(gone410);
   assert.equal(tolerated410.code, 0, tolerated410.stderr);
+  assert.equal(missingAttempts, 1, 'HTTP 410 reference was retried');
   assert.equal(JSON.parse(readFileSync(join(gone410, 'manifest.json'), 'utf8')).pages, 4, '410 reference counted as a mirrored page');
   assert.match(tolerated410.stdout, /mirrored 4 pages ->/);
   assert.equal(existsSync(join(gone410, 'reference', 'gone.html')), false, 'stale copy of a 410 page remains');

@@ -198,6 +198,7 @@ try {
 }
 
 const toolSchemas = session([request(1, 'tools/list')])[0].result.tools;
+assert.equal(toolSchemas.find(tool => tool.name === 'pb_command').inputSchema.properties.name.maxLength, 128);
 const validArgs = {
   pb_docs_search: { query: 'window', library: 'Window', limit: 2 },
   pb_command: { name: 'OpenWindow' },
@@ -222,7 +223,7 @@ const invalidToolArgs = [
   ['pb_command', {}, 'Required at name'],
   ['pb_command', { name: 42 }, 'Expected string, received number at name'],
   ['pb_command', { name: '' }, 'String must contain at least 1 character(s) at name'],
-  ['pb_command', { name: 'x'.repeat(81) }, 'String must contain at most 80 character(s) at name'],
+  ['pb_command', { name: 'x'.repeat(129) }, 'String must contain at most 128 character(s) at name'],
   ['pb_docs_search', { query: 'window', limit: 0 }, 'Number must be greater than or equal to 1 at limit'],
   ['pb_docs_search', { query: 'window', limit: 26 }, 'Number must be less than or equal to 25 at limit'],
   ['pb_docs_search', { query: 'window', limit: 1.5 }, 'Expected integer, received 1.5 at limit'],

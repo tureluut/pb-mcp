@@ -154,6 +154,16 @@
 
 ### Fixed
 
+- Long reference-page search results, including the `(reference)` suffix, fit
+  the shared 128-character `pb_command` schema and validation limit.
+- Windows UNC staging validates share descendants without querying bare share
+  attributes and normalizes dot segments before checking project containment.
+  Local regressions cover normalization, invalid paths, links, and localhost
+  share staging when the administrative share is available.
+- Optional online refreshes request missing 404/410 pages once, while retaining
+  retries for transient failures.
+- Local acceptance accepts a matching source fingerprint across Git revisions,
+  preserving stale-source rejection without rebuilding unchanged inputs.
 - Stdio and replay accept the same 1 MiB payload with LF or CRLF, including
   split CRLF reads; oversized and unterminated over-limit frames still fail.
 - `pb_run` preserves leading/trailing spaces, tabs, and line breaks in captured

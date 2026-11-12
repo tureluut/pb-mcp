@@ -25,6 +25,10 @@ if (git.status === 0) {
     assert.doesNotThrow(() => assertCurrentTarget(version(current, sourceFingerprint(root)), root));
     assert.throws(() => assertCurrentTarget(version(current, '0'.repeat(64)), root), /source fingerprint.*uncommitted.*rebuild/);
     assert.throws(() => assertCurrentTarget(version(current), root), /no source fingerprint.*rebuild/);
+
+    const staleBuild = 'g' + stale + suffix;
+    assert.doesNotThrow(() => assertCurrentTarget(version(staleBuild, sourceFingerprint(root)), root));
+    assert.throws(() => assertCurrentTarget(version(staleBuild, '0'.repeat(64)), root), /source fingerprint.*uncommitted.*rebuild/);
   }
 } else {
   console.log('Git checkout unavailable; stale/matching commit assertions skipped');
