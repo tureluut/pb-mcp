@@ -35,7 +35,11 @@ function snapshot(dir) {
 
 const main = join(project, 'main.pb');
 writeFileSync(main, '\uFEFF' + [
-  'EnableExplicit', 'XIncludeFile "sibling.pbi"', 'IncludePath "nested/"',
+  'EnableExplicit',
+  'CompilerIf #PB_Compiler_Thread = 0',
+  '  CompilerError "Thread-safe compilation is required"',
+  'CompilerEndIf',
+  'XIncludeFile "sibling.pbi"', 'IncludePath "nested/"',
   'XIncludeFile "helper.pbi"', 'IncludePath #PB_Compiler_FilePath',
   'DataSection', 'Payload:', 'IncludeBinary "assets/payload.bin"', 'EndDataSection',
   'If OpenConsole()', '  PrintN(SiblingText() + NestedText())',

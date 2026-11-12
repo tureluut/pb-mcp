@@ -28,6 +28,9 @@ to measure the current build on your own machine.
 The docs tools answer from a docs index built by the repo's Node tooling
 (see [Build from source](#build-from-source-including-the-json-index)).
 The compiler tools (`pb_check`, `pb_run`) work without an index.
+Both tools always enable the thread-safe runtime (`/THREAD` on Windows,
+`--thread` on Linux), including when checking code guarded by `#PB_Compiler_Thread`.
+Shared application state still needs its own synchronization.
 
 ## Requirements
 
@@ -84,7 +87,7 @@ overlapping builds cannot embed each other's documentation. Use distinct
     pbmcp.exe version          # compiler and docs versions should match
     build.cmd test            # build, then run the full local acceptance suite
     node test/run_tests.mjs    # acceptance suite, including installed-help checks
-    make-dist.cmd             # build and assemble the self-contained dist\ bundle
+    make-dist.cmd             # build/test dist\; set CADDY_EXE first (see Distribution)
     build.cmd check           # syntax only; does not regenerate documentation
 
 (`pb_check` preserves relative includes. `build.cmd check` also uses the build
@@ -98,7 +101,7 @@ for linking; bash):
     bash build.sh            # lint + compile to ./pbmcp
     bash build.sh check      # --check on the real tree (authoritative syntax gate)
     bash build.sh test       # build + full local acceptance suite
-    bash make-dist.sh        # assemble the self-contained dist/ bundle
+    bash make-dist.sh        # build/test dist/; set CADDY_EXE first (see Distribution)
 
 Both build scripts enable the thread-safe runtime (`/THREAD` on Windows,
 `--thread` on Linux). Documentation loading and request handling run on the
@@ -243,9 +246,10 @@ this also works for failed child suites inside the acceptance runner. Runtime
 workspaces are still cleaned up. Remove retained diagnostics after investigating.
 Run `node test/scratch_test.mjs` to verify this cleanup and retention behavior.
 
-For releases using the documented HTTPS gateway, also run the stock Caddy
-integration locally. Point `CADDY_EXE` at an installed Caddy executable and
-require the gateway check so it cannot silently skip (Git Bash on Windows):
+Distribution builds require the stock Caddy integration locally. Point
+`CADDY_EXE` at an installed Caddy executable; the packaging scripts force
+`REQUIRE_HTTP_GATEWAY=1` so this check cannot silently skip. To run the gateway
+tests independently (Git Bash on Windows):
 
     CADDY_EXE='C:/path/to/caddy.exe' REQUIRE_HTTP_GATEWAY=1 node --test test/http.test.mjs
 
@@ -253,7 +257,8 @@ On Linux, use the native Caddy path, for example `/usr/bin/caddy`.
 The test uses loopback connections and a temporary local certificate authority;
 it needs no public endpoint or hosted CI. Without `CADDY_EXE`, the ordinary
 acceptance suite skips gateway integration. `REQUIRE_HTTP_GATEWAY=1` makes a
-missing executable fail the check.
+missing executable fail the check. Packaging fails before building if
+`CADDY_EXE` is missing or does not name an executable file.
 
 ### Local benchmark
 
@@ -278,11 +283,20 @@ the results. Protocol, compiler, or measurement failures exit nonzero.
 
 ## Distribution
 
-    make-dist.cmd    (Windows)  /  make-dist.sh    (Linux)
+From Git Bash on Windows:
+
+    CADDY_EXE='C:/path/to/caddy.exe' ./make-dist.cmd
+
+On native Linux:
+
+    CADDY_EXE=/usr/bin/caddy bash make-dist.sh
 
 Builds the binary and matching installed-help index in a sibling staging
 directory (via the `PBMCP_OUT` override), assembles the bundle, and runs the full
-local acceptance suite against the staged binary before replacing `dist/`.
+local acceptance suite, including the required Caddy HTTPS gateway test,
+against the staged binary before replacing `dist/`. An installed stock Caddy
+executable is required only for release verification; it is not bundled or
+needed for stdio use. All gateway checks use loopback and a temporary local CA.
 The build writes its matching index directly to the staging directory through
 `PBMCP_INDEX_OUT`; packaging does not reread the shared documentation cache.
 Before the suite, a separate docs smoke test clears `PUREBASIC_MCP_INDEX`,

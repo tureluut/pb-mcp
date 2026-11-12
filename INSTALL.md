@@ -41,6 +41,10 @@ include it even without Git; direct compiler builds report `unknown`.
   `bash build.sh`), but the compiler tools need a runnable compiler.
 - No Node.js needed — a prebuilt docs index ships in the bundle.
 
+Both compiler tools always enable the thread-safe runtime (`/THREAD` on
+Windows, `--thread` on Linux). Shared application state still needs its own
+synchronization.
+
 ## 2. Point your MCP client at pbmcp
 
 pi — `~/.pi/agent/mcp.json` (Windows: `\\` escapes; Linux: plain POSIX path):

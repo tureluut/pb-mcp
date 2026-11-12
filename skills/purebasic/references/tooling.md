@@ -22,7 +22,7 @@ token-handling, and client compatibility details.
 - `pb_check` and `pb_run` stage the selected project tree into a bounded temporary workspace, so portable relative `XIncludeFile`s resolve like a native build. Pass `projectRoot` when the project reaches outside the entry file's directory (for example a parent-relative include); the default root is the entry file's parent. Symlinks/junctions, dangling links, oversized trees, and special entries are rejected with an actionable error — keep regular files inside the chosen root. `pb_run` executes inside the staged copy with the entry directory as cwd, so executable-relative DLL/assets lookups work; files the program writes are ephemeral and removed with the workspace, and nothing is copied back to the original tree.
 - Program arguments containing double quotes, NUL, or newlines are rejected because the launch interface cannot preserve them.
 - Prefer MCP over invoking `pbcompiler` through shells where argument translation may alter compiler switches. Use another compiler route only when MCP cannot verify the project and the alternative is safe and available.
-- The MCP `pb_check`/`pb_run` interface exposes no thread-safe compiler option. Code that uses threads must be verified with the project's native thread-safe build (`/THREAD` on Windows, `--thread` on Linux); a plain MCP execution does not verify thread-safe behavior. MCP checks remain useful for syntax and non-threaded logic.
+- `pb_check` and `pb_run` always enable the thread-safe runtime (`/THREAD` on Windows, `--thread` on Linux). Shared application state still needs its own synchronization. Use the project's native build when verification needs other compiler flags or configurations.
 
 ## Failures and unavailable tools
 

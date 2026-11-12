@@ -23,7 +23,8 @@ function run(overrides = {}) {
   const cmd = win ? (process.env.ComSpec || 'cmd.exe') : 'bash';
   const args = win ? ['/d', '/c', script] : [script];
   const result = spawnSync(cmd, args, { cwd: scratch, encoding: 'utf8', timeout: 30000,
-    windowsHide: true, env: { ...process.env, PBMCP_NODE_EXE: process.execPath, ...overrides } });
+    windowsHide: true, env: { ...process.env, PBMCP_NODE_EXE: process.execPath,
+      CADDY_EXE: process.execPath, REQUIRE_HTTP_GATEWAY: '0', ...overrides } });
   assert.equal(result.error, undefined, result.error?.message);
   return result;
 }
@@ -55,6 +56,7 @@ function assertNoStaging(detail = '') {
     'if (process.argv[2] !== process.env.PBMCP_OUT) throw new Error("staged docs executable was not selected");\n');
   writeFileSync(join(scratch, 'test', 'run_tests.mjs'),
     'if (process.env.FAIL_TESTS === "1") process.exit(1);\n' +
+    'if (process.env.REQUIRE_HTTP_GATEWAY !== "1") throw new Error("release gateway verification was not required");\n' +
     'if (!process.env.PBMCP_EXE) throw new Error("staged executable was not selected");\n');
   mkdirSync(join(scratch, 'skills', 'purebasic', 'references'), { recursive: true });
   writeFileSync(join(scratch, 'README.md'), 'readme');
@@ -64,7 +66,9 @@ function assertNoStaging(detail = '') {
   writeFileSync(join(scratch, 'packaged-index.json'), '{"commands":[]}');
   writeFileSync(join(scratch, 'skills', 'purebasic', 'SKILL.md'), 'skill');
   writeFileSync(join(scratch, 'skills', 'purebasic', 'references', 'guide.md'), 'guide');
-  writeFileSync(join(scratch, 'version'), 'process.exit(0);\n');
+  writeFileSync(join(scratch, 'version'),
+    'if (process.env.FAIL_CADDY_VERSION === "hang") setInterval(() => {}, 1000);\n' +
+    'else process.exit(process.env.FAIL_CADDY_VERSION === "1" ? 1 : 0);\n');
   writeFileSync(join(scratch, 'hold.js'), 'setInterval(() => {}, 1000);\n');
 
   if (win) {
@@ -86,6 +90,24 @@ function assertNoStaging(detail = '') {
       'if [ "${FAIL_SMOKE:-0}" = 1 ]; then printf invalid > "$PBMCP_OUT"; else cp "$PBMCP_NODE_EXE" "$PBMCP_OUT" && chmod +x "$PBMCP_OUT"; fi',
       '',
     ].join('\n'), { mode: 0o755 });
+  }
+
+  const invalidCaddy = join(scratch, 'invalid-caddy.exe');
+  writeFileSync(invalidCaddy, Buffer.from([0]), { mode: 0o755 });
+  for (const overrides of [
+    { CADDY_EXE: '' }, { CADDY_EXE: join(scratch, 'missing-caddy') },
+    { CADDY_EXE: scratch }, { CADDY_EXE: invalidCaddy },
+    { FAIL_CADDY_VERSION: '1' }, { FAIL_CADDY_VERSION: 'hang' },
+  ]) {
+    const previous = setPreviousDist();
+    const source = readFileSync(join(scratch, 'src', 'pbdocs-index.json'), 'utf8');
+    const result = run(overrides);
+    assert.notEqual(result.status, 0, 'missing or invalid Caddy unexpectedly allowed a release');
+    assert.match(result.stdout + result.stderr, /CADDY_EXE/);
+    assert.deepEqual(snapshot(dist), previous, 'Caddy preflight changed the previous bundle');
+    assert.equal(readFileSync(join(scratch, 'src', 'pbdocs-index.json'), 'utf8'), source,
+      'Caddy preflight entered the build');
+    assertNoStaging();
   }
 
   let previous = setPreviousDist();

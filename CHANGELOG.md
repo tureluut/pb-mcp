@@ -4,6 +4,13 @@
 
 ### Added
 
+- Both compiler tools enable the thread-safe runtime (`/THREAD` on Windows,
+  `--thread` on Linux), with a regression that requires `#PB_Compiler_Thread`.
+- Distribution builds require local Caddy HTTPS gateway verification and fail
+  before building when `CADDY_EXE` is missing or invalid. Ordinary development
+  acceptance runs retain optional gateway integration. The gateway fixture
+  accepts Windows CRLF line endings in the documented Caddy configuration.
+
 - Command-line usage through `--help` and `-h`, including replay, scanning,
   version, stdio, and authenticated HTTP options.
 - Local regressions for exact integer tool arguments and failed-test diagnostic

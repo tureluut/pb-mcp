@@ -3,7 +3,7 @@
 # make-dist.sh - build pbmcp and assemble the self-contained dist/
 # (Linux port of make-dist.cmd; the layout differs only in the binary name).
 #
-# Usage:  make-dist.sh
+# Usage:  CADDY_EXE=/path/to/caddy bash make-dist.sh
 #
 # Output layout:
 #   dist/pbmcp
@@ -18,6 +18,12 @@
 # ---------------------------------------------------------------------------
 set -u
 cd "$(dirname "$0")" || exit 1
+
+if [ -z "${CADDY_EXE:-}" ] || [ ! -f "$CADDY_EXE" ] || [ ! -x "$CADDY_EXE" ] ||
+   ! node -e "const r=require('node:child_process').spawnSync(process.env.CADDY_EXE,['version'],{timeout:15000,windowsHide:true,stdio:'ignore'});process.exit(r.status===0?0:1)"; then
+  echo "make-dist: set CADDY_EXE to an installed Caddy executable; release gateway verification is required"
+  exit 1
+fi
 
 STAGE=""
 BACKUP=""
@@ -77,7 +83,7 @@ echo "make-dist: smoke - packaged documentation"
 node test/package_docs.mjs "$STAGE/pbmcp" || fail
 
 echo "make-dist: testing staged pbmcp"
-PBMCP_EXE="$STAGE/pbmcp" node test/run_tests.mjs || fail
+REQUIRE_HTTP_GATEWAY=1 PBMCP_EXE="$STAGE/pbmcp" node test/run_tests.mjs || fail
 
 # A failed old-bundle rename leaves dist/ untouched; a failed publish restores it.
 if [ -e dist ] || [ -L dist ]; then mv -- dist "$BACKUP" || fail; fi

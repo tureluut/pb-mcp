@@ -25,6 +25,7 @@ CompilerSelect #PB_Compiler_OS
     #ProgReadFmt = #PB_Ascii       ; compiler output follows the console code page
     #SW_VERSION$ = "/VERSION"      ; "/"-switches are the documented Windows form
     #SW_CHECK$   = "/CHECK"
+    #SW_THREAD$  = "/THREAD"
     #SW_CONSOLE$ = "/CONSOLE"
     #SW_EXE$     = "/EXE"
   CompilerCase #PB_OS_Linux
@@ -34,6 +35,7 @@ CompilerSelect #PB_Compiler_OS
     #ProgReadFmt = #PB_UTF8        ; Linux compiler output is UTF-8
     #SW_VERSION$ = "--version"     ; "/"-switches do not exist on Linux
     #SW_CHECK$   = "--check"
+    #SW_THREAD$  = "--thread"
     #SW_CONSOLE$ = "--console"
     #SW_EXE$     = "--output"      ; /EXE has no Linux equivalent
 CompilerEndSelect

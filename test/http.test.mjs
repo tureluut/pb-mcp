@@ -189,7 +189,7 @@ function splitResponse(rawText) {
 }
 
 function gatewayConfig(root, port, backendPort) {
-  const install = readFileSync(fileURLToPath(new URL("../INSTALL.md", import.meta.url)), "utf8");
+  const install = readFileSync(fileURLToPath(new URL("../INSTALL.md", import.meta.url)), "utf8").replace(/\r\n?/g, "\n");
   const match = install.match(/```caddyfile\n([\s\S]*?# BEGIN PBMCP SECURE HTTP GATEWAY[\s\S]*?# END PBMCP SECURE HTTP GATEWAY[\s\S]*?)```/);
   assert.ok(match, "canonical Caddyfile block found in INSTALL.md");
   const storage = join(root, "caddy-storage").replaceAll("\\", "/");

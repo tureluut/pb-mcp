@@ -1298,7 +1298,7 @@ Procedure CompilerStepWithRetry(CompilerExe$, Flag$, SrcFile$, ExeOut$, WorkingD
   Protected started.i = ElapsedMilliseconds()
   Protected timeoutMs.i = #CHECK_TIMEOUT_MS
   If Flag$ = #SW_CONSOLE$ : timeoutMs = #COMPILE_TIMEOUT_MS : EndIf
-  Protected params$ = Flag$
+  Protected params$ = #SW_THREAD$ + " " + Flag$
   If ExeOut$ <> "" : params$ + " " + #SW_EXE$ + " " + ProcQ(ExeOut$) : EndIf
   params$ + " " + ProcQ(SrcFile$)
   RunProcessCapture(CompilerExe$, params$, WorkingDir$, timeoutMs, *r)

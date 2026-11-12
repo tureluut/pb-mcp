@@ -4,7 +4,7 @@ set "MSYS2_ARG_CONV_EXCL=*"
 rem ---------------------------------------------------------------------------
 rem make-dist.cmd - build pbmcp.exe and assemble the self-contained dist/
 rem
-rem Usage:  make-dist.cmd
+rem Usage:  set CADDY_EXE=C:\path\to\caddy.exe, then make-dist.cmd
 rem
 rem Output layout:
 rem   dist\pbmcp.exe
@@ -18,6 +18,12 @@ rem Builds in a sibling staging directory; the previous dist\ stays intact
 rem until the new bundle builds, copies, and passes its acceptance suite.
 rem ---------------------------------------------------------------------------
 cd /d "%~dp0" || exit /b 1
+
+if not defined CADDY_EXE goto :no_caddy
+if not exist "%CADDY_EXE%" goto :no_caddy
+if exist "%CADDY_EXE%\" goto :no_caddy
+node -e "const r=require('node:child_process').spawnSync(process.env.CADDY_EXE,['version'],{timeout:15000,windowsHide:true,stdio:'ignore'});process.exit(r.status===0?0:1)"
+if errorlevel 1 goto :no_caddy
 
 rem mkdir is atomic, so only one local publisher can recover/build/publish at a time.
 rem shortcut: a hard kill leaves this lock; remove it only after confirming no publisher is active.
@@ -78,6 +84,7 @@ if errorlevel 1 goto :fail
 
 echo make-dist: testing staged pbmcp.exe
 set "PBMCP_EXE=%STAGE%\pbmcp.exe"
+set "REQUIRE_HTTP_GATEWAY=1"
 node "%~dp0test\run_tests.mjs"
 if errorlevel 1 goto :fail
 
@@ -102,6 +109,10 @@ dir /b "dist" "dist\skills\purebasic"
 rmdir "%~dp0.dist-publish.lock" >nul 2>&1
 endlocal
 exit /b 0
+
+:no_caddy
+echo make-dist: set CADDY_EXE to an installed Caddy executable; release gateway verification is required
+exit /b 1
 
 :no_stage
 echo make-dist: could not create a unique staging directory
