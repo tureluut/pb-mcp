@@ -7,9 +7,11 @@ import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = realpathSync(resolve(process.env.PBMCP_EXE || join(root, process.platform === 'win32' ? 'pbmcp.exe' : 'pbmcp')));
+assertTestTarget(exe, root);
 const indexPath = resolve(process.env.PUREBASIC_MCP_INDEX || join(root, 'src', 'pbdocs-index.json'));
 const indexBytes = readFileSync(indexPath);
 const index = JSON.parse(indexBytes);
@@ -69,7 +71,19 @@ async function measure() {
     const handshakeMs = performance.now() - started;
     assert.equal(initialized.protocolVersion, '2025-03-26');
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-    const rssBytes = residentBytes(child.pid);
+    const rssAfterInitializeBytes = residentBytes(child.pid);
+    const firstDocsStarted = performance.now();
+    const firstDocs = await request('tools/call', { name: 'pb_command', arguments: { name: 'OpenWindow' } });
+    const firstDocsLookupMs = performance.now() - firstDocsStarted;
+    const firstDocsText = firstDocs.content[0]?.text;
+    assert.ok(typeof firstDocsText === 'string' && /^OpenWindow\s/.test(firstDocsText) && /\n\nSyntax: .+/.test(firstDocsText), JSON.stringify(firstDocs));
+    const rssAfterDocsLoadBytes = residentBytes(child.pid);
+    const warmDocsStarted = performance.now();
+    const warmDocs = await request('tools/call', { name: 'pb_docs_search', arguments: { query: 'window', limit: 5 } });
+    const warmDocsSearchMs = performance.now() - warmDocsStarted;
+    const warmDocsText = warmDocs.content[0]?.text;
+    assert.ok(typeof warmDocsText === 'string' && /window/i.test(warmDocsText) && /\d+\. .+ \([^)]+\) — .+/.test(warmDocsText),
+      JSON.stringify(warmDocs));
     const version = (await request('tools/call', { name: 'pb_version', arguments: {} })).content[0].text;
     assert.match(version, /^PureBasic \d+\.\d+ — /m);
     await request('tools/call', { name: 'pb_check', arguments: { file } });
@@ -77,11 +91,13 @@ async function measure() {
     const checked = await request('tools/call', { name: 'pb_check', arguments: { file } });
     const pbCheckMs = performance.now() - checkStarted;
     assert.match(checked.content[0].text, /^OK — /);
-    assert.ok(handshakeMs > 0 && rssBytes > 0 && pbCheckMs > 0);
+    assert.ok(handshakeMs > 0 && rssAfterInitializeBytes > 0 && firstDocsLookupMs > 0
+      && rssAfterDocsLoadBytes > 0 && warmDocsSearchMs > 0 && pbCheckMs > 0);
     child.stdin.end();
     assert.equal(await closed, 0, stderr);
     assert.equal(stderr, '');
-    return { handshakeMs, rssBytes, pbCheckMs, version };
+    return { handshakeMs, rssAfterInitializeBytes, firstDocsLookupMs, rssAfterDocsLoadBytes,
+      warmDocsSearchMs, pbCheckMs, version };
   } finally {
     child.stdin.destroy();
     child.kill('SIGKILL');
@@ -103,8 +119,11 @@ console.log(JSON.stringify({
   index: { path: indexPath, bytes: indexBytes.length, purebasicVersion: index.purebasicVersion,
     commands: index.commands.length, references: index.reference.length },
   warmups, samples,
-  method: 'Fresh process per sample; handshake includes spawn through initialize reply; RSS/working set after initialize, before docs; pb_check after version discovery and one warm check; preload and metrics disabled.',
+  method: 'Fresh process per sample; handshake includes spawn through initialize reply; first docs lookup is pb_command(OpenWindow), then warm pb_docs_search(window), both before pb_version; RSS/working set after initialize and after docs load; pb_check after version discovery and one warm check; preload and metrics disabled.',
   handshakeMsP50: median(results.map(result => result.handshakeMs)),
-  rssAfterInitializeMiBP50: median(results.map(result => result.rssBytes)) / 1024 / 1024,
+  rssAfterInitializeMiBP50: median(results.map(result => result.rssAfterInitializeBytes)) / 1024 / 1024,
+  firstDocsLookupMsP50: median(results.map(result => result.firstDocsLookupMs)),
+  rssAfterDocsLoadMiBP50: median(results.map(result => result.rssAfterDocsLoadBytes)) / 1024 / 1024,
+  warmDocsSearchMsP50: median(results.map(result => result.warmDocsSearchMs)),
   pbCheckMsP50: median(results.map(result => result.pbCheckMs)),
 }, null, 2));

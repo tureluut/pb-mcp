@@ -28,6 +28,13 @@ const args = process.argv.slice(2);
 const docsRoot = args[0];
 function argOf(name, dflt) {
   const i = args.indexOf(name);
+  for (let position = i; position >= 0; position = args.indexOf(name, position + 1)) {
+    const value = args[position + 1];
+    if (!value || value.startsWith('--')) {
+      console.error(`${name} requires a value`);
+      process.exit(2);
+    }
+  }
   return i >= 0 ? args[i + 1] : dflt;
 }
 const outFile = argOf('--out', null);

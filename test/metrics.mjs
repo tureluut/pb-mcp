@@ -5,9 +5,11 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + (process.platform === 'win32' ? '.exe' : '')));
+assertTestTarget(exe, root);
 const source = join(root, 'test', 'fixtures', 'hello.pb');
 const scratch = makeScratch('metrics');
 const running = new Set();

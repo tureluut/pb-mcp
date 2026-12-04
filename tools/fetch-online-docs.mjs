@@ -23,7 +23,14 @@ const args = process.argv.slice(2);
 let mirror = 'tmp/online-docs';
 let base = 'https://www.purebasic.com/documentation/';
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--base') base = args[++i];
+  if (args[i] === '--base') {
+    const value = args[++i];
+    if (!value || value.startsWith('--')) {
+      console.error('--base requires a value');
+      process.exit(2);
+    }
+    base = value;
+  }
   else mirror = args[i];
 }
 if (!base.endsWith('/')) base += '/';

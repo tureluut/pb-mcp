@@ -4,11 +4,13 @@ import { copyFileSync, cpSync, mkdirSync, utimesSync, writeFileSync } from 'node
 import { dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const win = process.platform === 'win32';
 const suffix = win ? '.exe' : '';
 const exe = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + suffix));
+assertTestTarget(exe, root);
 const scratch = makeScratch('regressions');
 const env = { ...process.env, PUREBASIC_MCP_NO_METRICS: '1', PBMCP_PRELOAD: '1', PBMCP_DOCS_TIMING: '0' };
 const cacheBase = join(scratch, 'cache');

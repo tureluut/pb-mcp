@@ -1,5 +1,16 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { sourceFingerprint } from '../tools/source-fingerprint.mjs';
+
+export function assertTestTarget(executable, root) {
+  if (process.env.PBMCP_EXE) return;
+  const version = execFileSync(executable, ['version'], {
+    cwd: root, encoding: 'utf8', timeout: 20000, windowsHide: true,
+    env: { ...process.env, PUREBASIC_MCP_NO_METRICS: '1', PBMCP_DOCS_TIMING: '0', PBMCP_PRELOAD: '0',
+      PUREBASIC_MCP_INDEX: join(root, 'test', 'fixtures', 'docs-index.json') },
+  });
+  assertCurrentTarget(version, root);
+}
 
 export function assertCurrentTarget(version, root, explicitExecutable) {
   if (explicitExecutable) return;

@@ -4,10 +4,12 @@ import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const win = process.platform === 'win32';
 const exe = resolve(process.env.PBMCP_EXE || join(root, win ? 'pbmcp.exe' : 'pbmcp'));
+assertTestTarget(exe, root);
 const scratch = makeScratch('package-docs');
 const bundle = join(scratch, 'bundle with spaces');
 mkdirSync(bundle);

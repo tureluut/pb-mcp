@@ -4,12 +4,14 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSyn
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 import { sourceFingerprint } from '../tools/source-fingerprint.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const win = process.platform === 'win32';
 const suffix = win ? '.exe' : '';
 const binary = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + suffix));
+assertTestTarget(binary, root);
 const scratch = makeScratch('build-isolation');
 const project = join(scratch, 'project with spaces');
 const bin = join(project, 'bin');

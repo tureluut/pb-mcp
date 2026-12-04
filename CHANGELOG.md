@@ -8,6 +8,13 @@
   acknowledged after the active tool finishes without stopping its program.
 - Explicit HTTP cancellation limits in the README and installation guide;
   active compiler/program cancellation requires stdio.
+- Focused server tests and the local benchmark reuse the acceptance suite's
+  stale-default-executable check; explicit `PBMCP_EXE` targets remain exempt.
+- Local benchmark measurements for first documentation lookup, warm search,
+  and memory after loading the documentation index.
+- Included-file warning regressions for both compiler tools, with the
+  compiler's missing warning-filename limitation documented.
+
 - Both compiler tools enable the thread-safe runtime (`/THREAD` on Windows,
   `--thread` on Linux), with a regression that requires `#PB_Compiler_Thread`.
 - Distribution builds require local Caddy HTTPS gateway verification and fail
@@ -103,7 +110,7 @@
   target rejects stale uncommitted build inputs as well as commit mismatches;
   explicit `PBMCP_EXE` overrides remain exempt.
 - Scanner golden comparisons have one owner in `test/index.mjs`; the acceptance
-  runner retains its scalar UTF-8 byte canaries without rescanning every fixture.
+  runner delegates scanner coverage there without duplicate UTF-8 byte canaries.
 - Project staging excludes VCS metadata files as well as directories, including
   Git worktree `.git` pointer files; local regressions cover both compiler tools.
 - Standalone acceptance tests fail before testing a default executable with a
@@ -160,6 +167,10 @@
 
 - Acceptance-suite timeout cleanup checks scan the server's runtime temporary
   directory, with a deliberate-leftover regression proving the scan detects it.
+- Documentation CLI options reject missing or empty values, including values
+  replaced by another flag, before generation or download. Local regressions
+  verify that invalid invocations preserve existing indexes, mirrors, and files
+  named after flags.
 - Long reference-page search results, including the `(reference)` suffix, fit
   the shared 128-character `pb_command` schema and validation limit.
 - Windows UNC staging validates share descendants without querying bare share

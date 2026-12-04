@@ -5,9 +5,11 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + (process.platform === 'win32' ? '.exe' : '')));
+assertTestTarget(exe, root);
 const scratch = makeScratch('compiler');
 const project = join(scratch, 'project with spaces');
 mkdirSync(join(project, 'nested'), { recursive: true });
@@ -146,6 +148,18 @@ for (const tool of ['pb_check', 'pb_run']) {
     PUREBASIC_MCP_NO_METRICS: '0', PUREBASIC_MCP_METRICS: warningMetrics }));
   assert.match(output, /Warnings \(2\):\r?\nLine 2: first warning\r?\nLine 3: second warning/);
   if (tool === 'pb_run') assert.ok(output.includes('warning program ran'), output);
+}
+const includedWarning = join(project, 'nested', 'included-warning.pbi');
+const warningEntry = join(project, 'included-warning.pb');
+writeFileSync(includedWarning, 'EnableExplicit\n\n\nCompilerWarning "included warning"\n');
+writeFileSync(warningEntry, 'EnableExplicit\nXIncludeFile "nested/included-warning.pbi"\n' +
+  'If OpenConsole()\n  PrintN("included warning program ran")\n  CloseConsole()\nEndIf\n');
+for (const tool of ['pb_check', 'pb_run']) {
+  const output = ok(invoke(tool, { file: warningEntry }));
+  // PureBasic 6.41 warning records omit the source path, so keep this summary pathless.
+  const warning = output.match(/Warnings \(1\):\r?\n([^\r\n]+)/)?.[1];
+  assert.equal(warning, 'Line 4: included warning', output);
+  if (tool === 'pb_run') assert.ok(output.includes('included warning program ran'), output);
 }
 for (const record of readFileSync(warningMetrics, 'utf8').trim().split('\n').map(line => JSON.parse(line))) {
   assert.equal(record.ok, true);
@@ -544,4 +558,4 @@ CloseConsole()
     assert.match(locked.stderr, /could not remove temporary workspace:/);
   }
 }
-console.log(`compiler tests passed (includes/resources/diagnostics, warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, output whitespace, stderr caps/UTF-8/deadlines, cleanup diagnostics, locked stale executables); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);
+console.log(`compiler tests passed (includes/resources/diagnostics, main and included-file warnings, bounded source reads, callback/escaped-string lint, compiler failures, metrics paths, args, output whitespace, stderr caps/UTF-8/deadlines, cleanup diagnostics, locked stale executables); 50,000 lines: ${Math.round(measured.ms)}ms wall, ${reported}ms reported`);

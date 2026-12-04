@@ -13,10 +13,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes } from "node:crypto";
 import { makeScratch } from "./scratch.mjs";
+import { assertTestTarget } from "./target.mjs";
 
 const suiteScratch = makeScratch("http");
 
 const exe = process.env.PBMCP_EXE || fileURLToPath(new URL(`../pbmcp${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+assertTestTarget(exe, dirname(dirname(fileURLToPath(import.meta.url))));
 const ACCEPT = "application/json, text/event-stream";
 const VERSION = "2025-11-25";
 const request = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });

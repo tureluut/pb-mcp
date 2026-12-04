@@ -21,8 +21,7 @@
 //   [8] missing-index UX, live on scratch dirs only: [A] missing env file,
 //       [B] invalid JSON, [C] explicit empty index (0 commands), [D]
 //       no-index server stays fully alive
-//   [9] scalar scanner UTF-8 canaries (goldens and batch parity: index.mjs)
-//   [10] companion skill integrity: SKILL.md frontmatter + routing, the
+//   [9] companion skill integrity: SKILL.md frontmatter + routing, the
 //        best-practices reference structure (BP01-BP30, nine topics), and
 //        local markdown link resolution
 //
@@ -828,20 +827,7 @@ console.log("\n[8] missing-index UX (live, scratch dirs only)");
 }
 
 // ===========================================================================
-console.log("\n[9] scalar scanner: UTF-8 byte canaries");
-// ===========================================================================
-{
-  const pages = join(testDir, "fixtures_html_scan", "pages");
-  for (const rel of ["Cipher/Base64DecoderBuffer.html", "Window/WindowEvent.html"]) {
-    const [library] = rel.split("/");
-    const actualBuffer = execFileSync(exe, ["scan", join(pages, rel), library, rel], { cwd: root, maxBuffer: 8 * 1024 * 1024, env: pinEnv() });
-    check(`UTF-8 canary: ${rel}`,
-      actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])) === rel.startsWith("Cipher/"));
-  }
-}
-
-// ===========================================================================
-console.log("\n[10] companion skill integrity");
+console.log("\n[9] companion skill integrity");
 // ===========================================================================
 {
   const skillDir = join(root, "skills", "purebasic");
@@ -897,7 +883,7 @@ console.log("\n[10] companion skill integrity");
 }
 
 // ===========================================================================
-console.log("\n[11] preload, parent paths, and index discovery regressions");
+console.log("\n[10] preload, parent paths, and index discovery regressions");
 // ===========================================================================
 try {
   console.log(execFileSync(process.execPath, [join(testDir, "regressions.mjs")], {
@@ -909,7 +895,7 @@ try {
   check("regressions pass", false, String(error.stdout || "") + String(error.stderr || error));
 }
 
-console.log("\n[12] compiler workflow, stdio lifecycle, and crawler regressions");
+console.log("\n[11] compiler workflow, stdio lifecycle, and crawler regressions");
 for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "credentials.mjs", "target_test.mjs", "scratch_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
   try {
     console.log(execFileSync(process.execPath, [join(testDir, test)], {

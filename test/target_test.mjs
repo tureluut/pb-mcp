@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
-import { assertCurrentTarget } from './target.mjs';
+import { assertCurrentTarget, assertTestTarget } from './target.mjs';
 import { sourceFingerprint } from '../tools/source-fingerprint.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -58,4 +58,23 @@ writeFileSync(join(scratch, 'README.md'), 'documentation-only edit');
 assert.equal(sourceFingerprint(scratch), original);
 writeFileSync(join(scratch, 'src', 'new.pb'), 'new source file');
 assert.throws(() => assertCurrentTarget(report, scratch), /source fingerprint.*rebuild/);
-console.log('test target checks passed (commit/source mismatch, uncommitted/new inputs, docs-only edits, override, legacy/no Git)');
+const savedEnv = { NODE_OPTIONS: process.env.NODE_OPTIONS, PBMCP_EXE: process.env.PBMCP_EXE };
+const reporter = join(scratch, 'version reporter.cjs');
+try {
+  delete process.env.PBMCP_EXE;
+  process.env.NODE_OPTIONS = '--require "' + reporter.replaceAll('\\', '/') + '"';
+  writeFileSync(reporter, 'process.stdout.write(' + JSON.stringify(version('unknown', sourceFingerprint(scratch))) + '); process.exit(0);');
+  assert.doesNotThrow(() => assertTestTarget(process.execPath, scratch));
+  writeFileSync(reporter, 'process.stdout.write(' + JSON.stringify(version('unknown', '0'.repeat(64))) + '); process.exit(0);');
+  assert.throws(() => assertTestTarget(process.execPath, scratch), /source fingerprint.*rebuild/);
+  writeFileSync(reporter, 'process.exit(7);');
+  assert.throws(() => assertTestTarget(process.execPath, scratch), error => error.status === 7);
+  process.env.PBMCP_EXE = 'explicit executable';
+  assert.doesNotThrow(() => assertTestTarget(join(scratch, 'missing executable'), scratch));
+} finally {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+console.log('test target checks passed (commit/source mismatch, uncommitted/new inputs, docs-only edits, override, legacy/no Git, executable probe and failure)');

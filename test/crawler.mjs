@@ -12,12 +12,14 @@ const scratch = makeScratch('crawler');
 let mode = 'missing';
 let transientAttempts = 0;
 let missingAttempts = 0;
+let requestCount = 0;
 let raceTarget;
 let referenceResponse;
 function referencePage(title, content = 'reference documentation') {
   return `<html><head><title>${title}</title></head><body><p align="center"><b><font size="5">${title}</font></b></p>${content}</body></html>`;
 }
 const server = createServer((req, res) => {
+  requestCount++;
   const path = new URL(req.url, 'http://localhost').pathname;
   if (path === '/') {
     const ref = mode === 'server' ? 'broken' : mode === 'transient' ? 'transient' : mode === 'reset' ? 'reset' : mode === 'manual-index' ? 'reference' : 'gone';
@@ -58,9 +60,9 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}/`;
 const previousManifest = JSON.stringify({ kind: 'online', url: base, crawledAt: '2026-11-08T00:00:00Z' });
 
-function crawl(dir, nodeArgs = []) {
+function crawl(dir, nodeArgs = [], options = ['--base', base]) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...nodeArgs, crawler, dir, '--base', base], { cwd: root, windowsHide: true });
+    const child = spawn(process.execPath, [...nodeArgs, crawler, dir, ...options], { cwd: root, windowsHide: true });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => stdout += chunk);
     child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
@@ -82,6 +84,20 @@ function crawl(dir, nodeArgs = []) {
 }
 
 try {
+  const invalidTarget = join(scratch, 'invalid-options');
+  mkdirSync(invalidTarget);
+  writeFileSync(join(invalidTarget, 'manifest.json'), previousManifest);
+  writeFileSync(join(invalidTarget, 'previous.html'), 'previous mirror');
+  for (const tail of [[], [''], ['--base', base]]) {
+    const invalid = await crawl(invalidTarget, [], ['--base', ...tail]);
+    assert.equal(invalid.code, 2, invalid.stdout + invalid.stderr);
+    assert.match(invalid.stderr, /--base requires a value/);
+    assert.equal(invalid.stdout, '');
+    assert.equal(requestCount, 0, 'invalid options started a download');
+    assert.equal(readFileSync(join(invalidTarget, 'manifest.json'), 'utf8'), previousManifest);
+    assert.equal(readFileSync(join(invalidTarget, 'previous.html'), 'utf8'), 'previous mirror');
+    assert.deepEqual(readdirSync(invalidTarget).sort(), ['manifest.json', 'previous.html']);
+  }
   for (const unsafe of [root, resolve(root, '..'), resolve(root, '../../..'), join(root, 'tools')]) {
     const result = await crawl(unsafe);
     assert.equal(result.code, 2, result.stderr);

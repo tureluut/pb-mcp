@@ -4,9 +4,11 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } fro
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = resolve(process.env.PBMCP_EXE || join(root, 'pbmcp' + (process.platform === 'win32' ? '.exe' : '')));
+assertTestTarget(exe, root);
 const scratch = makeScratch('index');
 const env = { ...process.env, PUREBASIC_MCP_NO_METRICS: '1', PBMCP_DOCS_TIMING: '0' };
 const fixturePages = join(root, 'test', 'fixtures_html_scan', 'pages');
@@ -192,6 +194,26 @@ assert.ok(command('Language constructs', legacy).includes('Local text is unavail
 
 // Failed scans/coverage must leave an existing output index intact.
 const previous = readFileSync(output);
+const mistakenOutput = join(scratch, '--pb-version');
+writeFileSync(mistakenOutput, 'keep this file');
+const validOptions = [['--out', output], ['--pb-version', 'fixture'], ['--pbmcp', exe]];
+for (const option of ['--out', '--pb-version', '--source-json', '--manifest', '--pbmcp']) {
+  const validArgs = validOptions.filter(([name]) => name !== option).flat();
+  for (const tail of [['--pb-version', 'fixture'], [], ['']]) {
+    const failed = spawnSync(process.execPath, [join(root, 'tools', 'build-online-index.mjs'), docs,
+      ...validArgs, option, ...tail], { cwd: scratch, env, encoding: 'utf8', timeout: 15000, windowsHide: true });
+    assert.ok(readFileSync(mistakenOutput, 'utf8') === 'keep this file', 'missing option value overwrote a flag-named file');
+    assert.deepEqual(readFileSync(output), previous, 'invalid options replaced the working index');
+    assert.equal(failed.status, 2, failed.stdout + failed.stderr);
+    assert.ok(failed.stderr.includes(option + ' requires a value'), failed.stderr);
+    assert.equal(failed.stdout, '', 'invalid options reached index generation');
+  }
+}
+const repeatedOption = spawnSync(process.execPath, [join(root, 'tools', 'build-online-index.mjs'), docs,
+  ...validOptions.flat(), '--out'], { cwd: scratch, env, encoding: 'utf8', timeout: 15000, windowsHide: true });
+assert.equal(repeatedOption.status, 2, repeatedOption.stdout + repeatedOption.stderr);
+assert.match(repeatedOption.stderr, /--out requires a value/);
+assert.deepEqual(readFileSync(output), previous, 'missing repeated option value replaced the working index');
 assert.notEqual(build(join(scratch, 'missing-scanner')).status, 0);
 assert.deepEqual(readFileSync(output), previous, 'scanner failure replaced the working index');
 const commandIndex = readFileSync(join(referenceDir, 'commandindex.html'));

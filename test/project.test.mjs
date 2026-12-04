@@ -10,11 +10,13 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { makeScratch } from "./scratch.mjs";
+import { assertTestTarget } from "./target.mjs";
 
 const inheritedTemp = tmpdir();
 const suiteScratch = makeScratch("project");
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = process.env.PBMCP_EXE || join(repo, `pbmcp${process.platform === "win32" ? ".exe" : ""}`);
+assertTestTarget(exe, repo);
 const env = {
   ...process.env,
   PUREBASIC_MCP_NO_METRICS: "1",

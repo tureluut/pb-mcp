@@ -4,9 +4,12 @@ import { cpSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeScratch } from './scratch.mjs';
+import { assertTestTarget } from './target.mjs';
 import { buildLocalIndex, cachedIndexMatches, checkHelpVersion, findLocalHelp, helpHash, indexContentHash, parserFingerprint } from '../tools/build-local-index.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const exe = resolve(process.env.PBMCP_EXE || join(root, process.platform === 'win32' ? 'pbmcp.exe' : 'pbmcp'));
+assertTestTarget(exe, root);
 const scratch = makeScratch('local-index');
 const home = join(scratch, 'installation with spaces');
 const docs = join(home, 'Help', 'English');
@@ -91,7 +94,6 @@ assert.notEqual(parserFingerprint(parserInputs), parserHash, 'HTML parser change
 
 // Exercise actual installed help, bootstrap compilation, and the warm cache.
 const win = process.platform === 'win32';
-const exe = resolve(process.env.PBMCP_EXE || join(root, win ? 'pbmcp.exe' : 'pbmcp'));
 const report = spawnSync(exe, ['version'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
 assert.equal(report.status, 0, report.stderr);
 const installation = report.stdout.match(/^PureBasic (\d+\.\d+) - (.+)$/m);

@@ -222,14 +222,15 @@ Crawler-only edits need no server rebuild; that test uses a local HTTP fixture.
 Standalone server tests use the root executable unless `PBMCP_EXE` selects
 another build. Check that override before testing so it points at the new binary.
 The full suite prints the selected executable and its version, including the
-source revision, before running checks.
-When using the default executable, it stops before testing if that binary's
+source revision, before running checks. Both the full suite and focused server
+tests stop before testing the default executable if that binary's
 source fingerprint differs from the current build inputs, including uncommitted
 changes. A matching fingerprint accepts an older Git revision, so committing
 unchanged build inputs does not require a rebuild. The fingerprint covers
 `src/*.pb`, the embedded docs index, and the shared build helper. Older Git
 builds without a fingerprint must be rebuilt; revision checks remain the
-fallback for those builds. Explicit `PBMCP_EXE` targets remain exempt.
+fallback for those builds. The local benchmark uses the same check.
+Explicit `PBMCP_EXE` targets remain exempt.
 The full suite includes 1,200 startup/shutdown sessions and deliberate timeout
 tests; run it at the acceptance gate below rather than after every small edit.
 
@@ -273,9 +274,12 @@ After building the server, run from Git Bash on Windows or native bash on Linux:
 This manual benchmark is separate from the acceptance gate and has no timing
 thresholds. It discards three warm-up sessions, then reports medians from 20
 fresh server processes as JSON. Each sample measures spawn through the
-`initialize` reply, the server's resident memory immediately after initialization
-(Windows working set or Linux `VmRSS`), and a `pb_check` round trip after compiler
-discovery and one warm check of `test/fixtures/hello.pb`. Docs preload and metrics
+`initialize` reply, the first `pb_command("OpenWindow")` round trip (including
+index loading), a warm `pb_docs_search("window")` round trip, and resident memory
+both after initialization and after the first documentation lookup (Windows
+working set or Linux `VmRSS`). It also measures a `pb_check` round trip after
+compiler discovery and one warm check of `test/fixtures/hello.pb`. Documentation
+timings precede `pb_version`, which also loads the index. Docs preload and metrics
 are disabled. Windows memory collection uses `tasklist.exe`; no PowerShell is needed.
 
 `PBMCP_EXE` selects another build. The benchmark explicitly pins
@@ -379,8 +383,11 @@ while its pings and cancellation notifications are handled immediately.
 Project validation and copy loops also poll for pings and cancellation; a
 cancelled staging operation discards its partial workspace before returning.
 
-Both compiler tools show warnings without treating them as errors. Warning
-sections are bounded to 40 entries and 4,000 characters. `pb_check` counts source
+Both compiler tools show warnings without treating them as errors. PureBasic
+6.41 can report warnings from included files without a filename; an unqualified
+warning line number may refer to an include, not the entry file. The server
+preserves the compiler's location information without guessing the filename.
+Warning sections are bounded to 40 entries and 4,000 characters. `pb_check` counts source
 lines in fixed-size chunks and retains text for hints and best-practice notes
 only for files up to 512 KiB; larger files still receive compiler diagnostics.
 It reads the validated staged copy, polls for cancellation between chunks, and
