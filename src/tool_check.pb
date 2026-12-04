@@ -5,26 +5,19 @@
 ; pipelines, the formatting helpers both compiler tools need (truncation/
 ; collapse rules) and the pb_check-specific error hints.
 ;
-; File-scope note vs the plan's module table: the docs-side formatting maps
-; to tools.pb, but
-; its generic string helpers (CapText/OneLine/FirstSentence/CollapseLines) are
-; needed by tool_run.pb, which includes this file EARLIER - so they live here,
-; at the top of the shared pipeline layer. Same for the process runner and
-; temp-copy management: both tools use them, split across tool_check.pb and
-; tool_run.pb.
+; Shared formatting, process capture, and temporary output management live
+; here because tool_run.pb is included after this file.
 ;
-; Pipeline semantics (frozen):
-;   - the user's source file is NEVER touched: compile a temp-dir copy
-;     (5.73 wrote PureBasic.exe next to the source; the temp dir isolates it)
+; Pipeline semantics:
+;   - compile a staged project copy so relative includes and resources resolve
+;   - the user's source file is NEVER modified; output stays in a temp directory
 ;   - compiler cwd = the temp dir (5.73 drops stray artifacts into cwd)
 ;   - /CHECK: syntax check only; /CONSOLE /EXE <abs>: build without launching
 ;     (5.73's plain /CONSOLE auto-launches the program - the orphan that
 ;     motivated the whole pipeline; verified harmless-but-correct on 6.40)
-;   - one retry when the compiler fails WITHOUT a line number (AV file-lock
-;     flake: "Error: Assembler / error: write failed.")
-;   - timeout kills the whole tree (taskkill /PID x /T /F, no shell)
-;   - temp dir always cleaned (retry with backoff; fresh exes are briefly
-;     AV-locked); cleanup failure is never surfaced
+;   - one retry for the known assembler write failure caused by file locks
+;   - per-run jobs/groups terminate contained descendants on success, timeout, or server exit
+;   - cleanup retries with backoff; retained temp directories are reported on stderr
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header).
 ; ---------------------------------------------------------------------------
@@ -43,8 +36,9 @@ EnableExplicit
 #COMPILE_TIMEOUT_MS = 30000
 #DEFAULT_RUN_TIMEOUT_MS = 15000
 #MAX_RUN_TIMEOUT_MS = 60000
-#MAX_CAPTURE_CHARS = 4194304   ; 4 MB capture guard per stream
-#STDERR_SPIN_MS = 5            ; poll flat out this long after a stderr line
+#MAX_CAPTURE_CHARS = 4194304   ; 4 MB byte capture guard per stream
+#CAPTURE_SPIN_MS = 5           ; poll flat out briefly after output arrives
+#MAX_LINT_SOURCE_BYTES = 512 * 1024
 
 ; JS String.trim(): PB Trim/LTrim/RTrim accept one character, not a set.
 Procedure.s TrimAll(Text$)
@@ -113,6 +107,15 @@ Procedure.s OneLine(Text$)
   ProcedureReturn OneLineCap(Text$, 0, @capped)
 EndProcedure
 
+Procedure.s SafePrefix(Text$, Max.i)
+  If Max > 0 And Max < Len(Text$)
+    Protected last.i = PeekU(@Text$ + (Max - 1) * SizeOf(Character))
+    Protected following.i = PeekU(@Text$ + Max * SizeOf(Character))
+    If last >= $D800 And last <= $DBFF And following >= $DC00 And following <= $DFFF : Max - 1 : EndIf
+  EndIf
+  ProcedureReturn Left(Text$, Max)
+EndProcedure
+
 ; First sentence, capped at ~max chars with an ellipsis (= firstSentence).
 ; Early cap: only the first Max+1 one-lined chars can influence the result,
 ; so the one-lining stops there instead of processing the whole text.
@@ -126,7 +129,7 @@ Procedure.s FirstSentence(Text$, Max.i = 60)
     ; within the first Max chars (endPos <= Max, so it is inside the window)
     ; or the Max-1 truncation with ellipsis applies
     If endPos > 0 And endPos <= Max : ProcedureReturn Left(line$, endPos) : EndIf
-    ProcedureReturn RTrim(Left(line$, Max - 1)) + "…"
+    ProcedureReturn RTrim(SafePrefix(line$, Max - 1)) + "…"
   EndIf
   ; uncapped: |line$| <= Max, so |sentence$| <= Max - never truncated
   Protected sentence$
@@ -141,7 +144,8 @@ EndProcedure
 ; Hard-cap text, marking how much was dropped (= cap).
 Procedure.s CapText(Text$, Max.i)
   If Len(Text$) <= Max : ProcedureReturn Text$ : EndIf
-  ProcedureReturn Left(Text$, Max) + Chr(10) + "… [+" + Str(Len(Text$) - Max) + " chars truncated]"
+  Protected prefix$ = SafePrefix(Text$, Max)
+  ProcedureReturn prefix$ + Chr(10) + "… [+" + Str(Len(Text$) - Len(prefix$)) + " chars truncated]"
 EndProcedure
 
 ; Collapse long examples by LINES (= collapseLines, keep default 20).
@@ -177,17 +181,27 @@ EndProcedure
 
 ; stripCompilerNoise: drop banner lines, collapse blank runs, trim.
 Procedure.s StripCompilerNoise(Output$)
-  Protected kept$ = "", prevBlank.i = #True, i.i, n.i, line$, t$
-  n = CountString(Output$, Chr(10)) + 1
-  For i = 1 To n
-    line$ = RTrim(Trim(StringField(Output$, i, Chr(10))), Chr(13))
+  ; Reserve one extra LF for an unterminated final line and copy each kept line once.
+  Protected length.i = Len(Output$), kept$ = Space(length + 1), written.i, lineLength.i
+  Protected prevBlank.i = #True, start.i, nextLine.i, line$, t$
+  While start < length
+    nextLine = start
+    While nextLine < length And PeekU(@Output$ + nextLine * SizeOf(Character)) <> 10
+      nextLine + 1
+    Wend
+    line$ = RTrim(Trim(PeekS(@Output$ + start * SizeOf(Character), nextLine - start, #PB_Unicode)), Chr(13))
+    start = nextLine + 1
     t$ = Trim(line$)
     If t$ <> "" And IsBannerLine(t$) : Continue : EndIf
     If t$ = "" And prevBlank : Continue : EndIf
-    kept$ + line$ + Chr(10)
+    lineLength = Len(line$)
+    If lineLength > 0 : CopyMemory(@line$, @kept$ + written * SizeOf(Character), lineLength * SizeOf(Character)) : EndIf
+    written + lineLength
+    PokeU(@kept$ + written * SizeOf(Character), 10)
+    written + 1
     prevBlank = Bool(t$ = "")
-  Next
-  ProcedureReturn TrimAll(kept$)
+  Wend
+  ProcedureReturn TrimAll(Left(kept$, written))
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -196,9 +210,10 @@ EndProcedure
 Structure DiagT
   line.i      ; 1-based source line, 0 when the compiler reported none
   message.s
+  file.s      ; included source, empty for the main source
 EndStructure
 
-Global Dim gDiagRe.i(3)
+Global Dim gDiagRe.i(4)
 Global gDiagReady.i = #False
 
 ; Group captures of the last ReMatch() call. GOTCHA FOUND LIVE ON 6.40:
@@ -211,6 +226,25 @@ Global gDiagReady.i = #False
 Global gReG1.s
 Global gReG2.s
 
+; PB regex offsets count Unicode code points; Mid() needs UTF-16 code units.
+Procedure.s RegexGroupText(Re.i, Text$, Group.i)
+  Protected first.i = RegularExpressionMatchPosition(Re) + RegularExpressionGroupPosition(Re, Group) - 1
+  Protected count.i = RegularExpressionGroupLength(Re, Group)
+  If first < 1 Or count <= 0 : ProcedureReturn "" : EndIf
+  Protected finish.i = first + count, character.i = 1, unit.i = 1, start.i = 1
+  Protected units.i = Len(Text$), code.i
+  While character < finish And unit <= units
+    If character = first : start = unit : EndIf
+    code = PeekU(@Text$ + (unit - 1) * SizeOf(Character))
+    If code >= $D800 And code <= $DBFF And unit < units
+      code = PeekU(@Text$ + unit * SizeOf(Character))
+      If code >= $DC00 And code <= $DFFF : unit + 1 : EndIf
+    EndIf
+    unit + 1 : character + 1
+  Wend
+  ProcedureReturn Mid(Text$, start, unit - start)
+EndProcedure
+
 ; Match Text$ against Re (must be a compiled #PB_Any regex); on a match fill
 ; gReG1/gReG2 with groups 1/2 ("" when the group does not exist). Returns the
 ; match result. Only the FIRST match of a single-line pattern is needed here
@@ -222,8 +256,8 @@ Procedure.i ReMatch(Re.i, Text$)
   If ExamineRegularExpression(Re, Text$)
     If NextRegularExpressionMatch(Re)
       matched = #True
-      If CountRegularExpressionGroups(Re) >= 1 : gReG1 = RegularExpressionGroup(Re, 1) : EndIf
-      If CountRegularExpressionGroups(Re) >= 2 : gReG2 = RegularExpressionGroup(Re, 2) : EndIf
+      If CountRegularExpressionGroups(Re) >= 1 : gReG1 = RegexGroupText(Re, Text$, 1) : EndIf
+      If CountRegularExpressionGroups(Re) >= 2 : gReG2 = RegexGroupText(Re, Text$, 2) : EndIf
     EndIf
   EndIf
   ProcedureReturn matched
@@ -231,10 +265,11 @@ EndProcedure
 
 Procedure DiagRulesInit()
   ; "Error: Line 2 - msg." / "Error: msg." / warning variants - PCRE verbatim
-  gDiagRe(0) = CreateRegularExpression(#PB_Any, "^Error: Line (\d+) - (.+?)\.?$")
+  gDiagRe(0) = CreateRegularExpression(#PB_Any, "^(?:Error: )?Line (\d+) - (.+?)\.?$")
   gDiagRe(1) = CreateRegularExpression(#PB_Any, "^Error: (.+?)\.?$")
   gDiagRe(2) = CreateRegularExpression(#PB_Any, "^Warning: Line (\d+) - (.+?)\.?$")
   gDiagRe(3) = CreateRegularExpression(#PB_Any, "^Warning: (.+)$")
+  gDiagRe(4) = CreateRegularExpression(#PB_Any, "^Error: in included file '(.+)'$")
   gDiagReady = #True
 EndProcedure
 
@@ -242,15 +277,25 @@ Procedure ParseDiagnostics(Output$, List Errors.DiagT(), List Warnings.DiagT())
   If Not gDiagReady : DiagRulesInit() : EndIf
   ClearList(Errors())
   ClearList(Warnings())
-  Protected n.i = CountString(Output$, Chr(10)) + 1
-  Protected i.i, raw$, m.i
-  For i = 1 To n
-    raw$ = Trim(RTrim(Trim(StringField(Output$, i, Chr(10))), Chr(13)))
+  Protected start.i, nextLine.i, length.i = Len(Output$), raw$, includedFile$
+  While start < length
+    nextLine = start
+    While nextLine < length And PeekU(@Output$ + nextLine * SizeOf(Character)) <> 10
+      nextLine + 1
+    Wend
+    raw$ = Trim(RTrim(Trim(PeekS(@Output$ + start * SizeOf(Character), nextLine - start, #PB_Unicode)), Chr(13)))
+    start = nextLine + 1
     If raw$ = "" : Continue : EndIf
+    If ReMatch(gDiagRe(4), raw$)
+      includedFile$ = gReG1
+      Continue
+    EndIf
     If ReMatch(gDiagRe(0), raw$)
       AddElement(Errors())
       Errors()\line = Val(gReG1)
       Errors()\message = gReG2
+      Errors()\file = includedFile$
+      includedFile$ = ""
     ElseIf ReMatch(gDiagRe(1), raw$)
       AddElement(Errors())
       Errors()\line = 0
@@ -264,7 +309,31 @@ Procedure ParseDiagnostics(Output$, List Errors.DiagT(), List Warnings.DiagT())
       Warnings()\line = 0
       Warnings()\message = gReG1
     EndIf
+  Wend
+EndProcedure
+
+; Linker/assembler details can follow a generic error without a source line.
+Procedure.i DiagnosticsNeedRaw(List Errors.DiagT())
+  If ListSize(Errors()) = 0 : ProcedureReturn #True : EndIf
+  ForEach Errors()
+    If Errors()\line = 0 : ProcedureReturn #True : EndIf
   Next
+  ProcedureReturn #False
+EndProcedure
+
+Procedure.s FormatWarnings(List Warnings.DiagT())
+  If ListSize(Warnings()) = 0 : ProcedureReturn "" : EndIf
+  Protected out$ = Chr(10) + "Warnings (" + Str(ListSize(Warnings())) + "):", shown.i
+  ForEach Warnings()
+    If shown >= 40 : Break : EndIf
+    out$ + Chr(10) + "Line " + Str(Warnings()\line) + ": " + Warnings()\message
+    If Warnings()\file <> "" : out$ + " (in " + Warnings()\file + ")" : EndIf
+    shown + 1
+  Next
+  If ListSize(Warnings()) > shown
+    out$ + Chr(10) + "… +" + Str(ListSize(Warnings()) - shown) + " more warnings"
+  EndIf
+  ProcedureReturn CapText(out$, 4000)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -277,74 +346,227 @@ Structure RunResT
   stdout.s
   stderr.s
   timedOut.i
+  cancelled.i
   durationMs.i
 EndStructure
 
-; Quote one arg for a raw command line; space-free, quote-free args pass
-; through verbatim (byte-identical spawn line on both OSes). RunProgram
-; hands Parameter$ to the child VERBATIM - no re-quoting (probe-sealed
-; 2026-10-13, tmp/probe_parent.pb: the child's GetCommandLine_() equals the
-; parent's Parameter$) - and DQUOTE grouping is identical on both OSes:
-; spike S6 (sealed, live WSL run): from parent Parameter 'a "b c" d' the
-; bash ground-truth child reported ARG[1]=<b c> AND the PB
-; ProgramParameter() child reported PBARG[1]=<b c>, i.e. one argv element,
-; quotes consumed. The older community claim of quotes reaching the child
-; verbatim (forum t=61786/t=81520) is disproven for current PB Linux. The
-; empty-arg '"·"' form is unmeasured on Linux but unreachable: call sites
-; pass only guarded, non-empty paths (see MakeTempCopy's whitespace guard -
-; quoting is the second belt, the /tmp fallback the first).
-;
-; Embedded '"' is NOT supported - probe-sealed 2026-10-13
-; (tmp/probe_parent*.pb): a PB child's ProgramParameter() parser treats
-; '\' as literal data and '"' as pure grouping - consumed as a delimiter,
-; never preserved as data ('\' does not escape it, '""' does not fold to a
-; literal). PureBasic children have NO command-line escape mechanism at
-; all, and CommandLineToArgvW '\'-escaping (probed, then REJECTED) injects
-; phantom backslashes into exactly the child population this pipeline
-; spawns: pbcompiler.exe for pb_check, a compiled fixture exe for pb_run -
-; both PB programs. Args carrying quotes therefore lose the quotes in the
-; child's argv (and may split at the quote); siblings stay intact.
+; PureBasic children consume grouping quotes and treat backslashes literally.
+; Quote whitespace/empty args; ToolRun rejects embedded quotes because this
+; parser cannot preserve them. Argument regressions live in test/compiler.mjs.
 Procedure.s ProcQ(Arg$)
   If Arg$ = "" : ProcedureReturn Chr(34) + Chr(34) : EndIf
   If FindString(Arg$, " ", 1) Or FindString(Arg$, Chr(9), 1) : ProcedureReturn Chr(34) + Arg$ + Chr(34) : EndIf
   ProcedureReturn Arg$
 EndProcedure
 
-; Tree-kill, whole child tree.
-;   Windows: taskkill /PID <pid> /T /F spawned without shell (plan
-;   requirement; /T takes the whole child tree - KillProgram alone only
-;   kills the direct child).
-;   Linux (S7-sealed): KillProgram on the direct child leaves grandchildren
-;   alive (spike survivors: two `sleep 60` processes outlived the killed
-;   parent), so the child runs under setsid (see RunProcessCapture), making
-;   PGID == the observed PID: TERM the whole group, give well-behaved
-;   children a 500 ms grace, then KILL the group unconditionally (against
-;   an already-reaped group the signal is a no-op, never a surfaced error).
-;   The caller's KillProgram backstop still covers the direct child.
-;   "kill" resolves through PATH (util-linux/procps - present on every
-;   glibc distro); if it cannot spawn, the backstop alone remains, exactly
-;   like the Windows taskkill-unresolvable path.
+CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+Import "kernel32.lib"
+  JobCreate(*attributes, *name) As "CreateJobObjectW"
+  JobOpen(access.l, inherit.l, *name) As "OpenJobObjectW"
+  JobAssign(job.i, process.i) As "AssignProcessToJobObject"
+  JobSetLimits(job.i, infoClass.l, *info, size.l) As "SetInformationJobObject"
+  JobTerminate(job.i, exitCode.l) As "TerminateJobObject"
+EndImport
+; Native job structures are not supplied by PureBasic's Windows residents.
+Structure JobBasicLimitsT Align #PB_Structure_AlignC
+  processTime.q
+  jobTime.q
+  flags.l
+  minWorkingSet.i
+  maxWorkingSet.i
+  activeProcesses.l
+  affinity.i
+  priority.l
+  scheduling.l
+EndStructure
+Structure JobLimitsT Align #PB_Structure_AlignC
+  basic.JobBasicLimitsT
+  ioCounters.q[6]
+  processMemory.i
+  jobMemory.i
+  peakProcessMemory.i
+  peakJobMemory.i
+EndStructure
+#PBMCP_JOB_EXTENDED_LIMITS = 9
+#PBMCP_JOB_KILL_ON_CLOSE = $2000
+#PBMCP_JOB_ASSIGN_PROCESS = 1
+#PBMCP_HANDLE_INHERIT = 1
+
+; The worker joins the job before starting user code. The server alone owns
+; the job handle, so server exit also terminates every contained process.
+Procedure.i RunJobWorker()
+  Protected name$ = ProgramParameter(1), eventName$ = name$ + "-started"
+  Protected job.i = JobOpen(#PBMCP_JOB_ASSIGN_PROCESS, #False, @name$)
+  If job = 0 : ProcedureReturn 1 : EndIf
+  If JobAssign(job, GetCurrentProcess_()) = 0
+    CloseHandle_(job)
+    ProcedureReturn 1
+  EndIf
+  CloseHandle_(job)
+  Protected started.i = OpenEvent_(#EVENT_MODIFY_STATE, #False, @eventName$)
+  If started = 0 : ProcedureReturn 1 : EndIf
+  Protected errorWriter.i = Val(ProgramParameter(2))
+  Protected command$ = ProcQ(ProgramParameter(3)), k.i
+  For k = 4 To CountProgramParameters() - 1
+    command$ + " " + ProcQ(ProgramParameter(k))
+  Next
+  Protected startup.STARTUPINFO, child.PROCESS_INFORMATION, exitCode.l = 1
+  startup\cb = SizeOf(STARTUPINFO)
+  startup\dwFlags = #STARTF_USESTDHANDLES | #STARTF_USESHOWWINDOW
+  startup\wShowWindow = #SW_HIDE
+  startup\hStdInput = GetStdHandle_(#STD_INPUT_HANDLE)
+  startup\hStdOutput = GetStdHandle_(#STD_OUTPUT_HANDLE)
+  startup\hStdError = errorWriter
+  If CreateProcess_(0, @command$, 0, 0, #True, #CREATE_NO_WINDOW, 0, 0, @startup, @child)
+    CloseHandle_(errorWriter)
+    SetEvent_(started)
+    CloseHandle_(started)
+    CloseHandle_(child\hThread)
+    WaitForSingleObject_(child\hProcess, #INFINITE)
+    GetExitCodeProcess_(child\hProcess, @exitCode)
+    CloseHandle_(child\hProcess)
+  Else
+    CloseHandle_(errorWriter)
+    CloseHandle_(started)
+  EndIf
+  ProcedureReturn exitCode
+EndProcedure
+CompilerElse
+ImportC ""
+  ProcessGroupSignal(pid.l, signal.l) As "kill"
+  ProcessOwnPid() As "getpid"
+  ProcessParentPid() As "getppid"
+  ProcessSetSignal(signal.l, *handler) As "signal"
+  ProcessParentDeath(option.l, signal.i, arg3.i, arg4.i, arg5.i) As "prctl"
+  ProcessPipe(*fds) As "pipe"
+  ProcessPipeFlags(fd.l, command.l, value.l) As "fcntl"
+  ProcessPipeRead(fd.l, *buffer, bytes.i) As "read"
+  ProcessPipeClose(fd.l) As "close"
+  ProcessPipeDup(fd.l, target.l) As "dup2"
+EndImport
+#PBMCP_PR_SET_PDEATHSIG = 1
+#PBMCP_F_SETFD = 2
+#PBMCP_F_SETFL = 4
+#PBMCP_FD_CLOEXEC = 1
+#PBMCP_O_NONBLOCK = 2048
+
+; shortcut: detached Linux descendants can escape; add stronger containment if they must be stopped.
 Procedure KillTree(Pid.i)
+  If ProcessGroupSignal(-Pid, 15) = 0 : Delay(500) : EndIf
+  ProcessGroupSignal(-Pid, 9)
+EndProcedure
+
+ProcedureC RunParentExited(signal.l)
+  ProcessGroupSignal(-ProcessOwnPid(), 9)
+EndProcedure
+
+Procedure.i RunJobWorker()
+  ProcessSetSignal(15, @RunParentExited())
+  If ProcessParentDeath(#PBMCP_PR_SET_PDEATHSIG, 15, 0, 0, 0) <> 0 : ProcedureReturn 1 : EndIf
+  ; The server may have exited between spawning this worker and prctl().
+  If ProcessParentPid() <> Val(ProgramParameter(1))
+    RunParentExited(15)
+    ProcedureReturn 1
+  EndIf
+  Protected errorWriter.i = Val(ProgramParameter(2))
+  If ProcessPipeDup(errorWriter, 2) < 0 : ProcedureReturn 1 : EndIf
+  If errorWriter <> 2 : ProcessPipeClose(errorWriter) : EndIf
+  Protected params$ = "", k.i
+  For k = 4 To CountProgramParameters() - 1
+    If k > 4 : params$ + " " : EndIf
+    params$ + ProcQ(ProgramParameter(k))
+  Next
+  Protected p.i = RunProgram(ProgramParameter(3), params$, GetCurrentDirectory(), #PB_Program_Open | #PB_Program_Hide)
+  If p = 0 : ProcedureReturn 1 : EndIf
+  WaitProgram(p)
+  Protected exitCode.i = ProgramExitCode(p)
+  CloseProgram(p)
+  ProcedureReturn exitCode
+EndProcedure
+CompilerEndIf
+
+Structure ErrorPipeT
+  reader.i
+  writer.i
+EndStructure
+
+Procedure CloseErrorPipe(Handle.i)
   CompilerIf #PB_Compiler_OS = #PB_OS_Windows
-    Protected p.i = RunProgram("taskkill", "/PID " + Str(Pid) + " /T /F", "",
-                               #PB_Program_Wait | #PB_Program_Hide)
-    If p = 0
-      ; taskkill unresolvable - the direct-kill fallback is
-      ; handled by the caller's KillProgram backstop
-    EndIf
+    CloseHandle_(Handle)
   CompilerElse
-    If RunProgram("kill", "-TERM -- -" + Str(Pid), "", #PB_Program_Wait | #PB_Program_Hide)
-      Delay(500)
-    EndIf
-    RunProgram("kill", "-KILL -- -" + Str(Pid), "", #PB_Program_Wait | #PB_Program_Hide)
+    ProcessPipeClose(Handle)
   CompilerEndIf
 EndProcedure
 
+Procedure.i OpenErrorPipe(*pipe.ErrorPipeT)
+  CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+    Protected attributes.SECURITY_ATTRIBUTES
+    attributes\nLength = SizeOf(SECURITY_ATTRIBUTES)
+    attributes\bInheritHandle = #True
+    If CreatePipe_(@*pipe\reader, @*pipe\writer, @attributes, 0) = 0 : ProcedureReturn #False : EndIf
+    If SetHandleInformation_(*pipe\reader, #PBMCP_HANDLE_INHERIT, 0) : ProcedureReturn #True : EndIf
+  CompilerElse
+    Protected Dim fds.l(1)
+    If ProcessPipe(@fds(0)) <> 0 : ProcedureReturn #False : EndIf
+    *pipe\reader = fds(0) : *pipe\writer = fds(1)
+    If ProcessPipeFlags(*pipe\reader, #PBMCP_F_SETFL, #PBMCP_O_NONBLOCK) = 0 And ProcessPipeFlags(*pipe\reader, #PBMCP_F_SETFD, #PBMCP_FD_CLOEXEC) = 0
+      ProcedureReturn #True
+    EndIf
+  CompilerEndIf
+  CloseErrorPipe(*pipe\reader)
+  CloseErrorPipe(*pipe\writer)
+  ProcedureReturn #False
+EndProcedure
+
+Procedure.i ReadErrorPipe(Handle.i, *Buffer, Size.i)
+  CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+    Protected available.l, bytes.l
+    If PeekNamedPipe_(Handle, 0, 0, 0, @available, 0) = 0 Or available <= 0 : ProcedureReturn 0 : EndIf
+    If Size > available : Size = available : EndIf
+    If ReadFile_(Handle, *Buffer, Size, @bytes, 0) : ProcedureReturn bytes : EndIf
+  CompilerElse
+    Protected bytes.i = ProcessPipeRead(Handle, *Buffer, Size)
+    If bytes > 0 : ProcedureReturn bytes : EndIf
+  CompilerEndIf
+  ProcedureReturn 0
+EndProcedure
+
+Structure CaptureT
+  *data
+  length.i
+  capacity.i
+  truncated.i
+EndStructure
+
+Procedure CaptureBytes(*capture.CaptureT, *Buffer, Bytes.i)
+  If Bytes > #MAX_CAPTURE_CHARS - *capture\length
+    Bytes = #MAX_CAPTURE_CHARS - *capture\length
+    *capture\truncated = #True
+  EndIf
+  If Bytes <= 0 : ProcedureReturn : EndIf
+  If *capture\length + Bytes > *capture\capacity
+    Protected capacity.i = (*capture\length + Bytes) * 2, *grown
+    If capacity < 65536 : capacity = 65536 : EndIf
+    If capacity > #MAX_CAPTURE_CHARS : capacity = #MAX_CAPTURE_CHARS : EndIf
+    If *capture\data
+      *grown = ReAllocateMemory(*capture\data, capacity)
+    Else
+      *grown = AllocateMemory(capacity)
+    EndIf
+    If *grown = 0
+      *capture\truncated = #True
+      ProcedureReturn
+    EndIf
+    *capture\data = *grown
+    *capture\capacity = capacity
+  EndIf
+  CopyMemory(*Buffer, *capture\data + *capture\length, Bytes)
+  *capture\length + Bytes
+EndProcedure
+
 ; runProcess port: spawn without shell, capture stdout/stderr, enforce the
-; timeout, kill the tree on timeout. Stdout is captured as raw bytes and
-; decoded UTF-8 once at the end (a multibyte char can never split across two
-; ReadProgramData calls this way). Stderr uses ReadProgramError, which never
-; blocks - the polling loop can always reach its timeout check.
+; timeout, kill the contained process group/job. Both streams use bounded byte reads and
+; decode UTF-8 once, so long lines cannot delay deadlines or grow without limit.
 Procedure RunProcessCapture(Exe$, Params$, WorkingDir$, TimeoutMs.i, *r.RunResT)
   *r\spawnFailed = #False
   *r\exitCodeUnknown = #False
@@ -352,47 +574,62 @@ Procedure RunProcessCapture(Exe$, Params$, WorkingDir$, TimeoutMs.i, *r.RunResT)
   *r\stdout = ""
   *r\stderr = ""
   *r\timedOut = #False
+  *r\cancelled = gRequestCancelled
+  If *r\cancelled : ProcedureReturn : EndIf
   Protected t0.i = ElapsedMilliseconds()
-  Protected p.i
+  Protected p.i, errorPipe.ErrorPipeT
+  Protected *scratch = AllocateMemory(65536)
+  If *scratch = 0
+    *r\spawnFailed = #True
+    ProcedureReturn
+  EndIf
+  If OpenErrorPipe(@errorPipe) = #False
+    FreeMemory(*scratch)
+    *r\spawnFailed = #True
+    ProcedureReturn
+  EndIf
   CompilerIf #PB_Compiler_OS = #PB_OS_Linux
-    ; setsid makes the child a session+group leader (PGID == PID) so one
-    ; group signal reaches the whole tree (see KillTree). util-linux setsid
-    ; execs the program directly - no fork - when it is not already a group
-    ; leader, which is the case for a freshly spawned child, so ProgramID()
-    ; IS the program's PID/PGID. If setsid itself cannot spawn, fall back to
-    ; a direct spawn: correct behavior, tree-kill degrades to the
-    ; KillProgram backstop.
-    p = RunProgram("setsid", Trim(ProcQ(Exe$) + " " + Params$), WorkingDir$, 
-                   #PB_Program_Open | #PB_Program_Read | #PB_Program_Error | #PB_Program_Hide)
-    If p = 0
-      p = RunProgram(Exe$, Params$, WorkingDir$,
-                     #PB_Program_Open | #PB_Program_Read | #PB_Program_Error | #PB_Program_Hide)
-    EndIf
+    ; The worker leads the group and kills its remaining members if the server exits.
+    p = RunProgram("setsid", ProcQ(ProgramFilename()) + " --job-worker " + Str(ProcessOwnPid()) + " " + Str(errorPipe\writer) + " " + ProcQ(Exe$) + " " + Params$, WorkingDir$,
+                   #PB_Program_Open | #PB_Program_Read | #PB_Program_Write | #PB_Program_Hide)
   CompilerElse
-    p = RunProgram(Exe$, Params$, WorkingDir$,
-                   #PB_Program_Open | #PB_Program_Read | #PB_Program_Error | #PB_Program_Hide)
+    Protected jobName$ = "Local\pbmcp-" + Str(GetCurrentProcessId_()) + "-" + Str(ElapsedMilliseconds()) + "-" + Str(Random(2147483647))
+    Protected eventName$ = jobName$ + "-started"
+    Protected job.i = JobCreate(0, @jobName$), started.i
+    Protected limits.JobLimitsT
+    limits\basic\flags = #PBMCP_JOB_KILL_ON_CLOSE
+    If job And GetLastError_() <> #ERROR_ALREADY_EXISTS
+      If JobSetLimits(job, #PBMCP_JOB_EXTENDED_LIMITS, @limits, SizeOf(limits))
+        started = CreateEvent_(0, #True, #False, @eventName$)
+        If started And GetLastError_() <> #ERROR_ALREADY_EXISTS
+          p = RunProgram(ProgramFilename(), "--job-worker " + ProcQ(jobName$) + " " + Str(errorPipe\writer) + " " + ProcQ(Exe$) + " " + Params$, WorkingDir$,
+                         #PB_Program_Open | #PB_Program_Read | #PB_Program_Write | #PB_Program_Hide)
+        EndIf
+      EndIf
+    EndIf
   CompilerEndIf
+  CloseErrorPipe(errorPipe\writer)
   If p = 0
+    CloseErrorPipe(errorPipe\reader)
+    FreeMemory(*scratch)
+    CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+      If started : CloseHandle_(started) : EndIf
+      If job : CloseHandle_(job) : EndIf
+    CompilerEndIf
     *r\spawnFailed = #True
     *r\durationMs = ElapsedMilliseconds() - t0
     ProcedureReturn
   EndIf
 
-  ; stdout accumulator (grows on demand; 4 MB cap with truncation marker)
-  Protected cap.i = 65536
-  Protected *acc = AllocateMemory(cap)
-  Protected accLen.i = 0, outTruncated.i = #False, errTruncated.i = #False
-  Protected *scratch = AllocateMemory(65536)
-  Protected killIssued.i = #False, n.i, available.i, drains.i, e$, panicAt.i = TimeoutMs + 10000
-  Protected gotErr.i, lastErrMs.i = -1000   ; last poll cycle that collected stderr
-  Protected newCap.i, newAcc   ; staged grow: only applied to *acc/cap on success
-  ; stderr lines: joined ONCE after the final drain (a per-line *r\stderr
-  ; append copies the whole accumulator each time - quadratic in bytes);
-  ; errChars mirrors what a mid-run Len(*r\stderr) would have been.
-  NewList errLines$()
-  Protected errChars.i = 0
+  ; Compiler/program children receive EOF instead of the MCP client's stdin.
+  WriteProgramData(p, #PB_Program_Eof, 0)
+
+  Protected output.CaptureT, errors.CaptureT
+  Protected killIssued.i = #False, n.i, available.i, drains.i, killedAt.i
+  Protected lastOutputMs.i = -1000
 
   While ProgramRunning(p)
+    PollControlMessages()
     ; 6.40 ReadProgramData waits for the requested SIZE, contrary to the
     ; reference's "up to size" wording. Read only the available snapshot.
     ; Bound work per poll so continuously flooding output cannot starve timeout.
@@ -404,153 +641,85 @@ Procedure RunProcessCapture(Exe$, Params$, WorkingDir$, TimeoutMs.i, *r.RunResT)
       n = ReadProgramData(p, *scratch, available)
       drains + 1
       If n <= 0 : Break : EndIf
-      If accLen + n > #MAX_CAPTURE_CHARS
-        n = #MAX_CAPTURE_CHARS - accLen
-        If n > 0
-          If accLen + n > cap
-            newCap = (accLen + n) * 2
-            newAcc = ReAllocateMemory(*acc, newCap)
-            If newAcc
-              *acc = newAcc
-              cap = newCap
-            EndIf
-          EndIf
-          If accLen + n <= cap   ; false after a failed grow - skip the copy
-            CopyMemory(*scratch, *acc + accLen, n)
-            accLen + n
-          EndIf
-        EndIf
-        outTruncated = #True
-        Break
-      EndIf
-      If accLen + n > cap
-        newCap = (accLen + n) * 2
-        newAcc = ReAllocateMemory(*acc, newCap)
-        If newAcc = 0
-          ; Grow failed (OOM): ReAllocateMemory's contract keeps the
-          ; ORIGINAL block valid at the old size, and cap (assigned only on
-          ; success) still matches it - drop this read (already consumed
-          ; from the pipe), mark truncated, stop draining this poll.
-          outTruncated = #True
-          Break
-        EndIf
-        *acc = newAcc
-        cap = newCap
-      EndIf
-      CopyMemory(*scratch, *acc + accLen, n)
-      accLen + n
+      CaptureBytes(@output, *scratch, n)
+      lastOutputMs = ElapsedMilliseconds()
     Wend
-    ; drain stderr (ReadProgramError never halts)
-    gotErr = #False
-    While #True
-      e$ = ReadProgramError(p)
-      If e$ = "" : Break : EndIf
-      gotErr = #True
-      If errChars < #MAX_CAPTURE_CHARS
-        AddElement(errLines$())
-        errLines$() = e$
-        errChars + Len(e$) + 1   ; a line that pushes past the cap is still
-      Else                       ; appended in full, exactly like today
-        errTruncated = #True
-      EndIf
-    Wend
+    For drains = 1 To 64
+      n = ReadErrorPipe(errorPipe\reader, *scratch, 65536)
+      If n <= 0 : Break : EndIf
+      CaptureBytes(@errors, *scratch, n)
+      lastOutputMs = ElapsedMilliseconds()
+    Next
 
-    If killIssued = #False And ElapsedMilliseconds() - t0 >= TimeoutMs
-      *r\timedOut = #True
+    If killIssued = #False And (gRequestCancelled Or ElapsedMilliseconds() - t0 >= TimeoutMs)
+      *r\cancelled = gRequestCancelled
+      *r\timedOut = Bool(Not *r\cancelled)
       killIssued = #True
-      KillTree(ProgramID(p))
+      killedAt = ElapsedMilliseconds()
+      CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+        JobTerminate(job, 1)
+      CompilerElse
+        KillTree(ProgramID(p))
+      CompilerEndIf
       KillProgram(p)
     EndIf
-    If killIssued And ElapsedMilliseconds() - t0 > panicAt
+    If killIssued And ElapsedMilliseconds() - killedAt > 10000
       *r\exitCodeUnknown = #True   ; unkillable past the panic backstop
       Break
     EndIf
-    If gotErr : lastErrMs = ElapsedMilliseconds() : EndIf
-    ; Sleep between polls ONLY while stderr has been quiet. The child's next
-    ; stderr write blocks until we read (PB's stderr pipe does not buffer
-    ; ahead), so a fixed sleep locks the drain to one line per sleep (~20 ms
-    ; on Windows) - an 80k-line flood needed ~28 min that way. While a line
-    ; arrived within #STDERR_SPIN_MS, keep polling flat out; quiet runs keep
-    ; the old 15 ms pace. Output-preserving: only drain scheduling changes.
-    If killIssued = #False And ElapsedMilliseconds() - lastErrMs >= #STDERR_SPIN_MS
+    If killIssued = #False And ElapsedMilliseconds() - lastOutputMs >= #CAPTURE_SPIN_MS
       Delay(15)
     EndIf
   Wend
 
-  ; final drain (buffered output after exit / after kill)
-  While AvailableProgramOutput(p)
+  ; Reap descendants before draining inherited pipes and removing their exe.
+  CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+    *r\spawnFailed = Bool(WaitForSingleObject_(started, 0) <> #WAIT_OBJECT_0)
+    CloseHandle_(started)
+    CloseHandle_(job)
+  CompilerElse
+    If Not killIssued : KillTree(ProgramID(p)) : EndIf
+  CompilerEndIf
+
+  ; Bound final reads: detached descendants may keep writing after the worker exits.
+  Protected remaining.i = #MAX_CAPTURE_CHARS - output\length + 1
+  While remaining > 0
     available = AvailableProgramOutput(p)
     If available > 65536 : available = 65536 : EndIf
+    If available > remaining : available = remaining : EndIf
     If available <= 0 : Break : EndIf
     n = ReadProgramData(p, *scratch, available)
     If n <= 0 : Break : EndIf
-    If accLen + n > #MAX_CAPTURE_CHARS
-      n = #MAX_CAPTURE_CHARS - accLen
-      outTruncated = #True
-    EndIf
-    If n > 0
-      If accLen + n > cap
-        newCap = (accLen + n) * 2
-        newAcc = ReAllocateMemory(*acc, newCap)
-        If newAcc
-          *acc = newAcc
-          cap = newCap
-        Else
-          ; OOM as in the poll loop: original block stays valid, cap still
-          ; matches it - skip the copy (read already consumed), mark truncated.
-          outTruncated = #True
-        EndIf
-      EndIf
-      If accLen + n <= cap   ; false after a failed grow - skip the copy
-        CopyMemory(*scratch, *acc + accLen, n)
-        accLen + n
-      EndIf
-    EndIf
+    CaptureBytes(@output, *scratch, n)
+    remaining - n
   Wend
-  While #True
-    e$ = ReadProgramError(p)
-    If e$ = "" : Break : EndIf
-    If errChars < #MAX_CAPTURE_CHARS
-      AddElement(errLines$())
-      errLines$() = e$
-      errChars + Len(e$) + 1
-    Else
-      errTruncated = #True
-    EndIf
+  remaining = #MAX_CAPTURE_CHARS - errors\length + 1
+  While remaining > 0
+    available = remaining
+    If available > 65536 : available = 65536 : EndIf
+    n = ReadErrorPipe(errorPipe\reader, *scratch, available)
+    If n <= 0 : Break : EndIf
+    CaptureBytes(@errors, *scratch, n)
+    remaining - n
   Wend
-
-  ; one linear join of the collected lines - same layout as the old
-  ; accumulator: every line followed by one LF. PeekS's Length is in
-  ; characters for #PB_Unicode (6.40 reference); PokeS returns BYTES
-  ; written, so the walk advances by its return value.
-  If errChars > 0
-    Protected *ebuf = AllocateMemory(errChars * SizeOf(Character) + SizeOf(Character))
-    If *ebuf
-      Protected eoff.i = 0
-      ForEach errLines$()
-        eoff + PokeS(*ebuf + eoff, errLines$() + Chr(10), -1, #PB_Unicode | #PB_String_NoZero)
-      Next
-      *r\stderr = PeekS(*ebuf, errChars, #PB_Unicode)
-      FreeMemory(*ebuf)
-    Else
-      errTruncated = #True     ; OOM: stderr dropped, marker shows why
-    EndIf
-  EndIf
+  CloseErrorPipe(errorPipe\reader)
 
   If *r\exitCodeUnknown
     *r\exitCode = -1
   Else
     *r\exitCode = ProgramExitCode(p)
   EndIf
-  If accLen > 0
+  If output\length > 0
     ; UTF-8 decode is deliberate: correct on CP65001 consoles (and Linux),
     ; may yield U+FFFD elsewhere; #PB_Ascii rejected (breaks CP65001).
-    *r\stdout = PeekS(*acc, accLen, #PB_UTF8 | #PB_ByteLength)
+    *r\stdout = PeekS(output\data, output\length, #PB_UTF8 | #PB_ByteLength)
   EndIf
-  If outTruncated : *r\stdout + Chr(10) + "…[stdout truncated at 4 MB]" : EndIf
-  If errTruncated : *r\stderr + Chr(10) + "…[stderr truncated at 4 MB]" : EndIf
+  If errors\length > 0 : *r\stderr = ReplaceString(PeekS(errors\data, errors\length, #PB_UTF8 | #PB_ByteLength), Chr(13), "") : EndIf
+  If output\truncated : *r\stdout + Chr(10) + "…[stdout truncated at 4 MB]" : EndIf
+  If errors\truncated : *r\stderr + Chr(10) + "…[stderr truncated at 4 MB]" : EndIf
   *r\durationMs = ElapsedMilliseconds() - t0
-  FreeMemory(*acc)
+  If output\data : FreeMemory(output\data) : EndIf
+  If errors\data : FreeMemory(errors\data) : EndIf
   FreeMemory(*scratch)
   CloseProgram(p)
 EndProcedure
@@ -685,6 +854,7 @@ EndProcedure
 Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
   Protected path$ = ResolvePath(InputPath$)
   Protected current$ = "", start.i = 1, i.i, component$, kind.i
+  Protected checkRoot.i = #True
   CompilerIf #PB_Compiler_OS = #PB_OS_Linux
     current$ = "/" : start = 2
   CompilerElse
@@ -694,7 +864,7 @@ Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
     ElseIf Left(path$, 2) = "\\"
       Protected serverEnd.i = FindString(path$, "\", 3)
       Protected shareEnd.i
-      If serverEnd = 0
+      If serverEnd <= 3 Or Left(path$, 4) = "\\?\" Or Left(path$, 4) = "\\.\"
         *stage\error = "unsupported or incomplete UNC path: " + path$
         ProcedureReturn #False
       EndIf
@@ -704,13 +874,19 @@ Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
       Else
         current$ = Left(path$, shareEnd - 1) : start = shareEnd + 1
       EndIf
+      If Len(current$) <= serverEnd Or GetFilePart(current$) = "." Or GetFilePart(current$) = ".."
+        *stage\error = "unsupported or incomplete UNC path: " + path$
+        ProcedureReturn #False
+      EndIf
+      ; GetFileAttributes rejects bare shares; validate every descendant instead.
+      checkRoot = #False
     Else
       *stage\error = "path is not an absolute local or UNC path: " + path$
       ProcedureReturn #False
     EndIf
   CompilerEndIf
 
-  If Len(current$) > 0 And Len(current$) < Len(path$)
+  If checkRoot And Len(current$) > 0 And Len(current$) < Len(path$)
     kind = ProjectNativeType(current$, *stage)
     If kind < 0 : ProcedureReturn #False : EndIf
     If kind = 3
@@ -744,6 +920,11 @@ Procedure.i ProjectCheckPathComponents(InputPath$, *stage.ProjectStageT)
 EndProcedure
 
 Procedure.i ProjectTimeAvailable(*stage.ProjectStageT, Path$)
+  PollControlMessages()
+  If gRequestCancelled
+    *stage\error = "project staging cancelled"
+    ProcedureReturn #False
+  EndIf
   If ElapsedMilliseconds() - *stage\started > #PROJECT_STAGE_TIMEOUT_MS
     *stage\error = "staging exceeded the 15-second time limit at " + Path$ + "; reduce the selected projectRoot"
     ProcedureReturn #False
@@ -757,6 +938,13 @@ Procedure.i ProjectCopyRegularFile(Source$, Destination$, ExpectedSize.q, *stage
     If *stage\error = "" : *stage\error = "entry changed or is not a regular file: " + Source$ : EndIf
     ProcedureReturn #False
   EndIf
+  CompilerIf #PB_Compiler_OS = #PB_OS_Linux
+    Protected attributes.i = GetFileAttributes(Source$)
+    If attributes = -1
+      *stage\error = "cannot read project file permissions: " + Source$
+      ProcedureReturn #False
+    EndIf
+  CompilerEndIf
   Protected input.i = ReadFile(#PB_Any, Source$)
   If input = 0
     *stage\error = "cannot open project file for reading: " + Source$
@@ -798,6 +986,11 @@ Procedure.i ProjectCopyRegularFile(Source$, Destination$, ExpectedSize.q, *stage
   If *stage\error = "" And (copied <> ExpectedSize Or FileSize(Source$) <> ExpectedSize)
     *stage\error = "source file changed while staging: " + Source$
   EndIf
+  CompilerIf #PB_Compiler_OS = #PB_OS_Linux
+    If *stage\error = "" And SetFileAttributes(Destination$, attributes) = 0
+      *stage\error = "cannot preserve staged file permissions: " + Destination$
+    EndIf
+  CompilerEndIf
   If *stage\error <> "" : ProcedureReturn #False : EndIf
   ProcedureReturn #True
 EndProcedure
@@ -840,10 +1033,10 @@ Procedure.i ProjectVisitDirectory(Source$, Destination$, Depth.i, *stage.Project
       *stage\error = "unsupported special filesystem entry in project tree: " + sourceEntry$
       Break
     EndIf
+    If LCase(name$) = ".git" Or LCase(name$) = ".hg" Or LCase(name$) = ".svn"
+      Continue
+    EndIf
     If kind = 1
-      If LCase(name$) = ".git" Or LCase(name$) = ".hg" Or LCase(name$) = ".svn"
-        Continue
-      EndIf
       If CopyTree And Not ProjectTimeAvailable(*stage, sourceEntry$) : Break : EndIf
       If Not ProjectVisitDirectory(sourceEntry$, destinationEntry$, Depth + 1, *stage, CopyTree)
         Break
@@ -952,7 +1145,7 @@ Procedure MakeTempCopy(SourceFile$, ProjectRoot$, *t.TempCopyT)
 
   stage\entries = 0 : stage\bytes = 0
   If Not ProjectVisitDirectory(*t\sourceRoot, *t\root, 0, @stage, #True)
-    *t\error = "project staging failed: " + stage\error + "; partial staged files were discarded"
+    *t\error = "project staging failed: " + stage\error
     CleanupTempDir(*t\dir)
     *t\dir = "" : *t\root = ""
     ProcedureReturn
@@ -976,6 +1169,40 @@ Procedure MakeTempCopy(SourceFile$, ProjectRoot$, *t.TempCopyT)
   *t\ok = #True
 EndProcedure
 
+CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+; Runtime-created reparse points must be removed without visiting their targets.
+Procedure.i RemoveTempTree(Path$)
+  Protected attributes.i = GetFileAttributes_(@Path$), error.i
+  If attributes = -1 Or (attributes & $FFFFFFFF) = $FFFFFFFF
+    error = GetLastError_()
+    ProcedureReturn Bool(error = #ERROR_FILE_NOT_FOUND Or error = #ERROR_PATH_NOT_FOUND)
+  EndIf
+  If attributes & #PROJECT_FILE_ATTRIBUTE_REPARSE_POINT
+    If attributes & #PROJECT_FILE_ATTRIBUTE_DIRECTORY
+      ProcedureReturn RemoveDirectory_(@Path$)
+    EndIf
+    ProcedureReturn DeleteFile_(@Path$)
+  EndIf
+  If Not (attributes & #PROJECT_FILE_ATTRIBUTE_DIRECTORY)
+    ProcedureReturn DeleteFile(Path$, #PB_FileSystem_Force)
+  EndIf
+
+  Protected directory.i = ExamineDirectory(#PB_Any, Path$, ""), ok.i = #True, name$
+  If directory = 0 : ProcedureReturn #False : EndIf
+  While NextDirectoryEntry(directory)
+    name$ = DirectoryEntryName(directory)
+    If name$ = "." Or name$ = ".." : Continue : EndIf
+    If Not RemoveTempTree(PathJoin(Path$, name$)) : ok = #False : EndIf
+  Wend
+  FinishDirectory(directory)
+  If Not ok : ProcedureReturn #False : EndIf
+  If attributes & #FILE_ATTRIBUTE_READONLY
+    If Not SetFileAttributes_(@Path$, attributes & ~#FILE_ATTRIBUTE_READONLY) : ProcedureReturn #False : EndIf
+  EndIf
+  ProcedureReturn RemoveDirectory_(@Path$)
+EndProcedure
+CompilerEndIf
+
 ; cleanupTemp: best-effort recursive delete; AV scanners hold fresh exes for
 ; a few hundred ms, hence the bounded backoff. Only callers holding the
 ; recorded owned workspace path may invoke this.
@@ -989,50 +1216,64 @@ Procedure CleanupTempDir(Dir$)
     Else : delay = 500
     EndIf
     If delay > 0 : Delay(delay) : EndIf
-    If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force)
-      ProcedureReturn
-    EndIf
+    CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+      If RemoveTempTree(Dir$) : ProcedureReturn : EndIf
+    CompilerElse
+      If DeleteDirectory(Dir$, "", #PB_FileSystem_Recursive | #PB_FileSystem_Force) Or FileSize(Dir$) = -1
+        ProcedureReturn
+      EndIf
+    CompilerEndIf
   Next
+  ConsoleError("pbmcp: could not remove temporary workspace: " + Dir$)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
 ; source reading (line count + hint lint)
 ; ---------------------------------------------------------------------------
 
-; Whole-file decode. Returns "" for missing/unreadable. The BOM character
-; (if any) is KEPT - the hint lints run against the same text as the line
-; count.
-Procedure.s ReadSourceWhole(File$)
-  Protected size.i = FileSize(File$)
-  If size < 0 : ProcedureReturn "" : EndIf
+; Count CR/LF/CRLF lines in chunks; retain UTF-8 text only within the lint limit.
+; The extra chunk detects overflow without allocating from the file's size.
+Procedure.i ReadCheckSource(File$, *Source.String)
+  *Source\s = ""
   Protected f.i = ReadFile(#PB_Any, File$)
-  If f = 0 : ProcedureReturn "" : EndIf
-  Protected *buf = AllocateMemory(size + 1)
-  If *buf = 0 : CloseFile(f) : ProcedureReturn "" : EndIf   ; "" = unreadable, per the contract
-  If ReadData(f, *buf, size) <> size   ; short read: decoding `size` bytes would read garbage
-    CloseFile(f)
-    FreeMemory(*buf)
-    ProcedureReturn ""
-  EndIf
+  If f = 0 : ProcedureReturn -1 : EndIf
+  Protected *buffer = AllocateMemory(#MAX_LINT_SOURCE_BYTES + 65536)
+  If *buffer = 0 : CloseFile(f) : ProcedureReturn -1 : EndIf
+  Protected expected.i = Lof(f), total.i, kept.i, bytes.i, i.i, c.a, last.a, lines.i
+  Protected started.i = ElapsedMilliseconds()
+  Repeat
+    PollControlMessages()
+    If gRequestCancelled Or ElapsedMilliseconds() - started >= #PROJECT_STAGE_TIMEOUT_MS
+      CloseFile(f)
+      FreeMemory(*buffer)
+      ProcedureReturn -1
+    EndIf
+    bytes = ReadData(f, *buffer + kept, 65536)
+    For i = 0 To bytes - 1
+      c = PeekA(*buffer + kept + i)
+      If c = 13 Or (c = 10 And last <> 13) : lines + 1 : EndIf
+      last = c
+    Next
+    total + bytes
+    If total <= #MAX_LINT_SOURCE_BYTES : kept = total : Else : kept = 0 : EndIf
+  Until bytes = 0
   CloseFile(f)
-  Protected s$ = PeekS(*buf, size, #PB_UTF8 | #PB_ByteLength)
-  FreeMemory(*buf)
-  ProcedureReturn s$
+  If total <> expected
+    FreeMemory(*buffer)
+    ProcedureReturn -1
+  EndIf
+  If total > 0
+    If last <> 10 And last <> 13 : lines + 1 : EndIf
+    If total <= #MAX_LINT_SOURCE_BYTES
+      *Source\s = PeekS(*buffer, total, #PB_UTF8 | #PB_ByteLength)
+    EndIf
+  EndIf
+  FreeMemory(*buffer)
+  ProcedureReturn lines
 EndProcedure
 
-; sourceLines: \n, \r\n, \r aware; a single trailing terminator is not an
-; extra line; empty file = 0.
-Procedure.i SourceLines(Text$)
-  If Text$ = "" : ProcedureReturn 0 : EndIf
-  Protected norm$ = ReplaceString(Text$, Chr(13) + Chr(10), Chr(10))
-  norm$ = ReplaceString(norm$, Chr(13), Chr(10))
-  Protected n.i = CountString(norm$, Chr(10)) + 1
-  If Right(norm$, 1) = Chr(10) : n - 1 : EndIf
-  ProcedureReturn n
-EndProcedure
-
-; sourceLineAtNorm: 1-based line over an ALREADY CRLF-normalized text (lone
-; \r stays in-line, as before) - StringField only. The caller normalizes
+; sourceLineAtNorm: 1-based line over ALREADY CR/LF-normalized text.
+; StringField only. The caller normalizes
 ; once; the old SourceLineAt re-normalized the whole file per call.
 Procedure.s SourceLineAtNorm(Text$, Line.i)
   If Line < 1 : ProcedureReturn "" : EndIf
@@ -1043,36 +1284,36 @@ EndProcedure
 ; compile step with transient-failure retry
 ; ---------------------------------------------------------------------------
 
-; isTransientCompileFailure: every error is line-less (infra flake).
+; Retry only the observed assembler write failure; other errors need a fix.
 Procedure.i IsTransientCompileFailure(Output$)
   NewList errs.DiagT()
   NewList warns.DiagT()
   ParseDiagnostics(Output$, errs(), warns())
   If ListSize(errs()) = 0 : ProcedureReturn #False : EndIf
   ForEach errs()
-    If errs()\line <> 0 : ProcedureReturn #False : EndIf
+    If errs()\line <> 0 Or LCase(errs()\message) <> "assembler" : ProcedureReturn #False : EndIf
   Next
-  ProcedureReturn #True
+  ProcedureReturn Bool(FindString(LCase(Output$), "error: write failed"))
 EndProcedure
 
 ; CompilerStepWithRetry: cwd pinned to the temp dir; the output switch gets
 ; the absolute output path (suppresses 5.73 auto-launch; correct on 6.40).
-; One retry when the failure is line-less. Switch spellings are per-OS
+; One retry for the known assembler write failure. Switch spellings are per-OS
 ; constants (#SW_* in config.pb): Windows "/CHECK" "/CONSOLE" "/EXE",
 ; Linux "--check" "--console" "--output" - "/"-switches do not exist there.
-Procedure CompilerStepWithRetry(CompilerExe$, Flag$, SrcFile$, ExeOut$, *r.RunResT)
+Procedure CompilerStepWithRetry(CompilerExe$, Flag$, SrcFile$, ExeOut$, WorkingDir$, *r.RunResT)
+  Protected started.i = ElapsedMilliseconds()
   Protected timeoutMs.i = #CHECK_TIMEOUT_MS
   If Flag$ = #SW_CONSOLE$ : timeoutMs = #COMPILE_TIMEOUT_MS : EndIf
-  Protected params$ = Flag$
+  Protected params$ = #SW_THREAD$ + " " + Flag$
   If ExeOut$ <> "" : params$ + " " + #SW_EXE$ + " " + ProcQ(ExeOut$) : EndIf
   params$ + " " + ProcQ(SrcFile$)
-  Protected cwd$ = GetPathPart(SrcFile$)
-
-  RunProcessCapture(CompilerExe$, params$, cwd$, timeoutMs, *r)
-  If *r\exitCode <> 0 And *r\exitCode <> -1 And *r\timedOut = #False And IsTransientCompileFailure(*r\stdout)
+  RunProcessCapture(CompilerExe$, params$, WorkingDir$, timeoutMs, *r)
+  If Not gRequestCancelled And *r\exitCode <> 0 And *r\exitCode <> -1 And *r\timedOut = #False And IsTransientCompileFailure(*r\stdout)
     Delay(250)
-    RunProcessCapture(CompilerExe$, params$, cwd$, timeoutMs, *r)
+    RunProcessCapture(CompilerExe$, params$, WorkingDir$, timeoutMs, *r)
   EndIf
+  *r\durationMs = ElapsedMilliseconds() - started
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -1090,8 +1331,7 @@ Global gHintsReady.i = #False
 Procedure HintsInit()
   gHintUndeclared = CreateRegularExpression(#PB_Any, "\bvariables? have to be declared:\s*(.+)$", #PB_RegularExpression_NoCase)
   gHintConstType  = CreateRegularExpression(#PB_Any, "\bcan'?t have a type\b", #PB_RegularExpression_NoCase)
-  ; probe-sealed 2026-10-13 on 5.73 x86 AND 6.40 x64 (tmp/bp-probe/): identical
-  ; message text on both, so the message regex is version-safe
+  ; The same scope diagnostic is used by the supported compiler versions.
   gHintProcScope  = CreateRegularExpression(#PB_Any, "'(?:protected|static)' can only be used inside a procedure", #PB_RegularExpression_NoCase)
   gHintDimAs      = CreateRegularExpression(#PB_Any, "\bDim\s+\w+\s+As\s+", #PB_RegularExpression_NoCase)
   gHintBadComment = CreateRegularExpression(#PB_Any, "^\s*(?:'|//)", #PB_RegularExpression_NoCase)
@@ -1107,6 +1347,8 @@ EndProcedure
 ; buildHints: priority order undeclared -> const-type -> source lints (dim-as,
 ; bad-comment, vb-sub) -> unknown-command bucket; deduplicated by pattern,
 ; capped at 2.
+Declare.s BpStripLine(Line$)
+
 Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hints$())
   ClearList(Hints$())
   If ListSize(Errors()) = 0 : ProcedureReturn : EndIf
@@ -1119,7 +1361,7 @@ Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hin
       Protected name$ = StringField(Trim(ReplaceString(cap$, ",", " ")), 1, " ")
       If name$ <> ""
         AddElement(Hints$())
-        Hints$() = "Hint: EnableExplicit is on — declare it first, e.g. `Define " + name$ + ".i` (or `.s` for a string)."
+        Hints$() = "Hint: EnableExplicit is on — declare it first, e.g. `Define " + name$ + "`."
         Break
       EndIf
     EndIf
@@ -1145,14 +1387,17 @@ Procedure BuildHints(List Errors.DiagT(), List Buckets$(), SourceText$, List Hin
 
   ; 2-4. source-line lint at the reported error positions
   If SourceText$ <> ""
-    ; normalize CRLF once for the whole loop (lone CR stays in-line, as before)
+    ; Normalize line endings once for the whole loop.
     Protected normText$ = ReplaceString(SourceText$, Chr(13) + Chr(10), Chr(10))
+    normText$ = ReplaceString(normText$, Chr(13), Chr(10))
     Protected dimAs.i = #False, badComment.i = #False, vbSub.i = #False, procDollar.i = #False
     ForEach Errors()
+      If Errors()\file <> "" : Continue : EndIf
       Protected src$ = SourceLineAtNorm(normText$, Errors()\line)
       If src$ = "" : Continue : EndIf
-      If Not dimAs And MatchRegularExpression(gHintDimAs, src$) : dimAs = #True : EndIf
       If Not badComment And MatchRegularExpression(gHintBadComment, src$) : badComment = #True : EndIf
+      src$ = BpStripLine(src$)
+      If Not dimAs And MatchRegularExpression(gHintDimAs, src$) : dimAs = #True : EndIf
       If Not vbSub And MatchRegularExpression(gHintVbSub, src$) : vbSub = #True : EndIf
       If Not procDollar And MatchRegularExpression(gLintProcDollar, src$) : procDollar = #True : EndIf
       If dimAs And badComment And vbSub And procDollar : Break : EndIf
@@ -1194,24 +1439,29 @@ EndProcedure
 ; ---------------------------------------------------------------------------
 ; best-practice scan (always-on lint; fires on OK and error results alike)
 ; ---------------------------------------------------------------------------
-; Rules (sealed 2026-10-13, tmp/bp-probe/): only things the compiler silently
+; Rules cover things the compiler silently
 ; ACCEPTS - Global inside a procedure, Goto/Gosub, a file without
 ; EnableExplicit. Rules the compiler already rejects (Protected/Static at
 ; file scope, '$' procedure names) are HINTS in BuildHints above, not here.
 
-; Strip string literals ("...", "" escape) then cut at the ; comment start.
+; Strip normal and escaped string literals, then cut at the ; comment start.
 ; Per-line by design: PB has no multiline strings, so a stray quote can only
 ; degrade that one line, never leak across lines.
 Procedure.s BpStripLine(Line$)
-  Protected out$ = "", i.i = 1, n.i = Len(Line$), c$
+  Protected i.i = 1, n.i = Len(Line$), c.i, written.i = 0, escaped.i
+  Protected out$ = Space(n)
   While i <= n
-    c$ = Mid(Line$, i, 1)
-    If c$ = Chr(34)
+    c = PeekU(@Line$ + (i - 1) * SizeOf(Character))
+    If c = 34
+      escaped = #False
+      If i > 1 : escaped = Bool(PeekU(@Line$ + (i - 2) * SizeOf(Character)) = 126) : EndIf
       i + 1
       While i <= n
-        c$ = Mid(Line$, i, 1)
-        If c$ = Chr(34)
-          If Mid(Line$, i + 1, 1) = Chr(34)   ; "" = escaped quote, stays inside
+        c = PeekU(@Line$ + (i - 1) * SizeOf(Character))
+        If escaped And c = 92
+          i + 2
+        ElseIf c = 34
+          If i < n And PeekU(@Line$ + i * SizeOf(Character)) = 34
             i + 2
           Else
             i + 1
@@ -1221,31 +1471,30 @@ Procedure.s BpStripLine(Line$)
           i + 1
         EndIf
       Wend
-      out$ + " "                              ; keep token separation
-    ElseIf c$ = ";"
+      written + 1                            ; prefilled space keeps token separation
+    ElseIf c = 59
       Break
     Else
-      out$ + c$
+      PokeU(@out$ + written * SizeOf(Character), c)
+      written + 1
       i + 1
     EndIf
   Wend
-  ProcedureReturn out$
+  ProcedureReturn Left(out$, written)
 EndProcedure
 
 ; First keyword of a stripped line, lowercased (keywords are case-insensitive;
 ; first-word matching keeps ProcedureReturn from entering procedure depth).
 Procedure.s BpFirstWord(Strip$)
-  Protected t$ = LCase(Trim(Strip$))
-  Protected out$ = "", i.i, n.i = Len(t$), c$
+  Protected t$ = LCase(TrimAll(Strip$))
+  Protected i.i, n.i = Len(t$), c$
   For i = 1 To n
-    c$ = Mid(t$, i, 1)
-    If (c$ >= "a" And c$ <= "z") Or (c$ >= "0" And c$ <= "9") Or c$ = "_"
-      out$ + c$
-    Else
+    c$ = PeekS(@t$ + (i - 1) * SizeOf(Character), 1, #PB_Unicode)
+    If (c$ < "a" Or c$ > "z") And (c$ < "0" Or c$ > "9") And c$ <> "_"
       Break
     EndIf
   Next
-  ProcedureReturn out$
+  ProcedureReturn Left(t$, i - 1)
 EndProcedure
 
 ; BpScan: collect the notes. Line-anchored notes first (source order), the
@@ -1254,26 +1503,33 @@ Procedure BpScan(SourceText$, List Notes$())
   ClearList(Notes$())
   If SourceText$ = "" : ProcedureReturn : EndIf
   Protected norm$ = ReplaceString(SourceText$, Chr(13) + Chr(10), Chr(10))
-  Protected nLines.i = CountString(norm$, Chr(10)) + 1
+  norm$ = ReplaceString(norm$, Chr(13), Chr(10))
+  Protected length.i = Len(norm$)
   Protected explicitSeen.i = #False, inProc.i = #False
   Protected globalLine.i = 0, gotoLine.i = 0
-  Protected i.i, s$, w$
-  For i = 1 To nLines
-    s$ = BpStripLine(StringField(norm$, i, Chr(10)))
+  Protected i.i = 0, start.i = 0, nextLine.i = 0, s$, w$
+  Repeat
+    While nextLine < length And PeekU(@norm$ + nextLine * SizeOf(Character)) <> 10
+      nextLine + 1
+    Wend
+    i + 1
+    s$ = BpStripLine(PeekS(@norm$ + start * SizeOf(Character), nextLine - start, #PB_Unicode))
     w$ = BpFirstWord(s$)
     If w$ = "global" And inProc And globalLine = 0 : globalLine = i : EndIf
     If (w$ = "goto" Or w$ = "gosub") And gotoLine = 0 : gotoLine = i : EndIf
     If w$ = "enableexplicit" : explicitSeen = #True : EndIf
     ; depth: any stripped line containing endprocedure exits (nets zero for
-    ; one-line `Procedure X() : EndProcedure`); first word "procedure" enters.
+    ; one-line `Procedure X() : EndProcedure`); Procedure/ProcedureC enters.
     ; Mid-line `: EndProcedure` and a macro-local `Procedure` without an
     ; EndProcedure in the same macro are the known tradeoffs - best-effort lint.
     If FindString(LCase(s$), "endprocedure", 1) > 0
       inProc = #False
-    ElseIf w$ = "procedure"
+    ElseIf w$ = "procedure" Or w$ = "procedurec"
       inProc = #True
     EndIf
-  Next
+    start = nextLine + 1
+    nextLine = start
+  Until start >= length
   If globalLine > 0
     AddElement(Notes$())
     Notes$() = "Line " + Str(globalLine) + ": `Global` inside a procedure creates hidden shared state — declare globals at file scope."
@@ -1292,13 +1548,10 @@ EndProcedure
 ; pb_check result
 ; ---------------------------------------------------------------------------
 
-; Line-less errors (POLINK etc.) print as "Line 0: msg" verbatim - the
-; golden sessions pin those bytes, so no beautification here.
-Procedure.s FormatCheckResult(DurationMs.i, LineCount.i, Ok.i, TimedOut.i, List Errors.DiagT(), RawTail$, File$, SourceText$, List Buckets$())
+; Keep source diagnostics compact; include raw details for line-less failures.
+Procedure.s FormatCheckResult(StartMs.i, LineCount.i, Ok.i, TimedOut.i, List Errors.DiagT(), List Warnings.DiagT(), RawTail$, File$, SourceText$, List Buckets$())
   Protected out$ = ""
-  If Ok
-    out$ = "OK — " + Str(LineCount) + " lines, " + Str(DurationMs) + " ms (" + File$ + ")"
-  Else
+  If Not Ok
     If TimedOut
       out$ = "COMPILER TIMEOUT after " + Str(#CHECK_TIMEOUT_MS) + " ms (" + File$ + ")"
     Else
@@ -1319,17 +1572,20 @@ Procedure.s FormatCheckResult(DurationMs.i, LineCount.i, Ok.i, TimedOut.i, List 
       ForEach Errors()
         If shown >= 40 : Break : EndIf
         out$ + Chr(10) + "Line " + Str(Errors()\line) + ": " + Errors()\message
+        If Errors()\file <> "" : out$ + " (in " + Errors()\file + ")" : EndIf
         shown + 1
       Next
       If ListSize(Errors()) > shown
         out$ + Chr(10) + "… +" + Str(ListSize(Errors()) - shown) + " more errors"
       EndIf
-      If ListSize(Errors()) = 0 And RawTail$ <> ""
+      If RawTail$ <> ""
         out$ + Chr(10) + "Raw compiler output (last lines):"
         out$ + Chr(10) + RawTail$
       EndIf
     EndIf
   EndIf
+
+  out$ + FormatWarnings(Warnings())
 
   ; best-practice notes: last section (least severe); silence on clean files
   ; keeps every pinned OK/ERROR shape byte-identical
@@ -1343,6 +1599,9 @@ Procedure.s FormatCheckResult(DurationMs.i, LineCount.i, Ok.i, TimedOut.i, List 
       Next
     EndIf
   EndIf
+  If Ok
+    out$ = "OK — " + Str(LineCount) + " lines, " + Str(ElapsedMilliseconds() - StartMs) + " ms (" + File$ + ")" + out$
+  EndIf
   ProcedureReturn CapText(out$, #CHECK_CAP)
 EndProcedure
 
@@ -1352,28 +1611,24 @@ EndProcedure
 Structure CheckResT
   ok.i
   lineCount.i
-  durationMs.i
   timedOut.i
   rawTail.s
   sourceText.s
   stagingError.s
   List errors.DiagT()
+  List warnings.DiagT()
 EndStructure
 
 ; runCheck: temp-copy + /CHECK + parse + rawTail extraction.
 Procedure RunCheck(CompilerExe$, AbsFile$, ProjectRoot$, *c.CheckResT)
   ClearList(*c\errors())
+  ClearList(*c\warnings())
   *c\ok = #False
   *c\lineCount = 0
-  *c\durationMs = 0
   *c\timedOut = #False
   *c\rawTail = ""
   *c\sourceText = ""
   *c\stagingError = ""
-
-  Protected src$ = ReadSourceWhole(AbsFile$)
-  *c\sourceText = src$   ; single read: ToolCheck reuses this for hints/BpScan
-  *c\lineCount = SourceLines(src$)
 
   Protected copy.TempCopyT
   MakeTempCopy(AbsFile$, ProjectRoot$, @copy)
@@ -1382,17 +1637,28 @@ Procedure RunCheck(CompilerExe$, AbsFile$, ProjectRoot$, *c.CheckResT)
     ProcedureReturn
   EndIf
 
+  Protected source.String
+  *c\lineCount = ReadCheckSource(copy\file, @source)
+  If *c\lineCount < 0
+    CleanupTempDir(copy\dir)
+    *c\rawTail = "cannot read staged source file within the 15-second limit: " + AbsFile$
+    ProcedureReturn
+  EndIf
+  *c\sourceText = source\s
+
   Protected proc.RunResT
-  CompilerStepWithRetry(CompilerExe$, #SW_CHECK$, copy\file, "", @proc)
+  CompilerStepWithRetry(CompilerExe$, #SW_CHECK$, copy\file, PathJoin(copy\dir, "check" + #ExeSuffix$), GetPathPart(copy\file), @proc)
+  proc\stdout = ReplaceString(proc\stdout, copy\root, Left(AbsFile$, Len(copy\sourceRoot)))
+  proc\stderr = ReplaceString(proc\stderr, copy\root, Left(AbsFile$, Len(copy\sourceRoot)))
   CleanupTempDir(copy\dir)
 
-  NewList warningsLocal.DiagT()
-  ParseDiagnostics(proc\stdout, *c\errors(), warningsLocal())
-  *c\durationMs = proc\durationMs
+  ParseDiagnostics(proc\stdout, *c\errors(), *c\warnings())
   *c\timedOut = proc\timedOut
   *c\ok = Bool(proc\spawnFailed = #False And proc\exitCode = 0 And proc\timedOut = #False And ListSize(*c\errors()) = 0)
 
-  If *c\ok = #False And ListSize(*c\errors()) = 0 And proc\spawnFailed = #False
+  If proc\spawnFailed
+    *c\rawTail = "Compiler failed to start: " + CompilerExe$
+  ElseIf *c\ok = #False And DiagnosticsNeedRaw(*c\errors())
     Protected combined$ = proc\stdout
     If TrimAll(proc\stderr) <> "" : combined$ + Chr(10) + proc\stderr : EndIf
     Protected stripped$ = StripCompilerNoise(combined$)
@@ -1413,6 +1679,7 @@ Procedure RunCheck(CompilerExe$, AbsFile$, ProjectRoot$, *c.CheckResT)
 EndProcedure
 
 Procedure ToolCheck(IdValue.i, Args.i)
+  Protected startMs.i = ElapsedMilliseconds()
   Protected compiler$ = ConfigCompiler()
   If compiler$ = ""
     SendTextResult(IdValue, "PureBasic compiler not found. Install PureBasic (or set PUREBASIC_HOME to its install dir) and restart the server.", #True)
@@ -1447,6 +1714,7 @@ Procedure ToolCheck(IdValue.i, Args.i)
     SendTextResult(IdValue, res\stagingError, #True)
     ProcedureReturn
   EndIf
+  If gRequestCancelled : ProcedureReturn : EndIf
 
   ; metrics: one compile event, resolved path, real error parsing -
   ; ONLY on the success path
@@ -1455,15 +1723,8 @@ Procedure ToolCheck(IdValue.i, Args.i)
   NewList buckets$()
   ForEach res\errors() : AddElement(msgs$()) : msgs$() = res\errors()\message : Next
   MetricsClassifyBuckets(msgs$(), buckets$())
-  MetricsAppend("pb_check", abs$, okBuckets, ListSize(msgs$()), buckets$(), res\durationMs)
 
-  ; source text feeds the hints + best-practice scan: RunCheck already read
-  ; and decoded it - reuse it under the same sane-size guard instead of a
-  ; second full read+UTF-8-decode of the file
-  Protected sourceText$ = ""
-  If FileSize(abs$) <= 512 * 1024
-    sourceText$ = res\sourceText
-  EndIf
-
-  SendTextResult(IdValue, FormatCheckResult(res\durationMs, res\lineCount, res\ok, res\timedOut, res\errors(), res\rawTail, fileArg$, sourceText$, buckets$()), Bool(Not res\ok))
+  Protected output$ = FormatCheckResult(startMs, res\lineCount, res\ok, res\timedOut, res\errors(), res\warnings(), res\rawTail, fileArg$, res\sourceText, buckets$())
+  MetricsAppend("pb_check", abs$, okBuckets, ListSize(msgs$()), buckets$(), ElapsedMilliseconds() - startMs)
+  SendTextResult(IdValue, output$, Bool(Not res\ok))
 EndProcedure

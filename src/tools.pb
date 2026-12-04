@@ -1,21 +1,18 @@
 ﻿; ---------------------------------------------------------------------------
 ; tools.pb - tool registry + tools/list schemas + the two docs tools.
 ;
-; All four tools are live. Compiler handlers live in tool_check.pb
+; Compiler handlers live in tool_check.pb
 ; (pb_check) and tool_run.pb (pb_run); their results are formatted by
 ; FormatCheckResult / FormatRunResult over there, since the include order
 ; puts this file last. This file owns:
 ;   - tools/list schemas (names, titles, descriptions incl. em-dashes,
 ;     property constraints, required arrays, additionalProperties, $schema,
 ;     annotations). PB ComposeJSON alphabetizes object
-;     members (plan gotcha), so WIRE member order is alphabetical by design -
+;     members, so wire member order is alphabetical -
 ;     consumers compare parsed structures, the values are exact.
 ;   - pb_docs_search / pb_command handlers incl. formatSearchResults /
-;     formatCommandEntry and the did-you-mean path (per the plan's module
-;     table)
-;   - dispatch: unknown tool -> "MCP error -32602: Tool <name> not found"
-;     as an isError text result; metrics
-;     moved into the compiler handlers (dispatch-level stub removed)
+;     formatCommandEntry and the did-you-mean path
+;   - dispatch and protocol errors; metrics live in the compiler handlers
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header). The em-dashes
 ; in the descriptions below double as the encoding canary.
@@ -25,15 +22,6 @@ EnableExplicit
 ; ---------------------------------------------------------------------------
 ; schema builders
 ; ---------------------------------------------------------------------------
-Procedure AddProp(Props.i, Name$, JsonType$, Desc$)
-  Protected p.i = AddJSONMember(Props, Name$)
-  SetJSONObject(p)
-  SetJSONString(AddJSONMember(p, "type"), JsonType$)
-  If Desc$ <> ""
-    SetJSONString(AddJSONMember(p, "description"), Desc$)
-  EndIf
-EndProcedure
-
 ; string prop constraints - minLength always present, maxLength only when
 ; constrained (0 = none).
 Procedure AddStrProp(Props.i, Name$, Desc$, MinLen.i, MaxLen.i)
@@ -104,7 +92,7 @@ EndProcedure
 ; index-missing error - docs tools only
 ; ---------------------------------------------------------------------------
 Procedure SendIndexMissing(IdValue.i)
-  SendTextResult(IdValue, DocsIndexDetail() + Chr(10) + "Build the index (node tools/build-online-index.mjs) or drop index-*.json next to the executable, then restart the server.", #True)
+  SendTextResult(IdValue, DocsIndexDetail() + Chr(10) + DocsIndexRecoveryHint(), #True)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -163,10 +151,8 @@ Procedure.s JoinJSONStrArray(Arr.i, Sep$)
   ProcedureReturn out$
 EndProcedure
 
-; Syntax and Parameters are never truncated - the final COMMAND_CAP clip can
-; only eat Description/Remarks/Example/SeeAlso; the exact call signature
-; always survives. Each section appends
-; independently, fixed order, "\n\n" between present sections.
+; Syntax and parameters come first, but the final COMMAND_CAP can truncate any
+; section, including an oversized signature. CapText appends a truncation marker.
 Procedure.s FormatCommandEntry(Entry.i)
   Protected parts$ = ""
   Protected retVal$ = Trim(MemberStr(Entry, "returnValue", ""))
@@ -227,32 +213,40 @@ EndProcedure
 ; reference-page formatter (0.3.1)
 ; ---------------------------------------------------------------------------
 
-; The index carries title/id/file/summary only - never the page text - so
-; the answer is the full-text locator plus the one-fetch instruction, not
-; a paraphrase of the page from its title.
+; Aliases share text by file; old indexes retain a source-URL fallback.
 Procedure.s FormatReferenceEntry(Entry.i)
   Protected title$ = MemberStr(Entry, "title", "")
   Protected summary$ = Trim(MemberStr(Entry, "summary", ""))
   Protected out$ = title$ + "  [reference page]"
-  out$ + Chr(10) + Chr(10) + "Full text: " + #DOCS_URL_BASE$ + MemberStr(Entry, "file", "")
-  out$ + Chr(10) + "Reference pages cover language constructs, not library commands - fetch"
-  out$ + Chr(10) + "the URL for the full page (one fetch answers it)."
-  If summary$ <> "" And summary$ <> title$
-    out$ + Chr(10) + Chr(10) + "Summary: " + summary$
+  Protected file$ = MemberStr(Entry, "file", "")
+  Protected text$ = DocsReferenceText(file$)
+  If text$ = ""
+    Protected commandFile$ = GetFilePart(file$)
+    Protected command.i = 0
+    If Len(commandFile$) > 5 And LCase(Right(commandFile$, 5)) = ".html"
+      command = DocsFindCommand(Left(commandFile$, Len(commandFile$) - 5))
+    EndIf
+    If command And LCase(MemberStr(command, "file", "")) = LCase(file$)
+      text$ = FormatCommandEntry(command)
+    EndIf
   EndIf
-  ProcedureReturn out$
+  out$ + Chr(10) + Chr(10) + "Full text: " + #DOCS_URL_BASE$ + file$
+  If text$ <> ""
+    out$ + Chr(10) + Chr(10) + text$
+  Else
+    out$ + Chr(10) + "Local text is unavailable in this index. From a source checkout, run build.cmd (Windows) or bash build.sh (Linux) to index the selected compiler's installed help and rebuild. " +
+      "For a packaged server, replace index.json (or the file selected by PUREBASIC_MCP_INDEX) with a current index. You can also fetch the full text URL above."
+    If summary$ <> "" And summary$ <> title$
+      out$ + Chr(10) + Chr(10) + "Summary: " + summary$
+    EndIf
+  EndIf
+  ProcedureReturn CapText(out$, #COMMAND_CAP)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
 ; pb_docs_search
 ; ---------------------------------------------------------------------------
 Procedure ToolDocsSearch(IdValue.i, Args.i)
-  DocsIndexEnsure()
-  If Not DocsIndexOk()
-    SendIndexMissing(IdValue)
-    ProcedureReturn
-  EndIf
-
   Protected sOut.String   ; an *out.String must
                           ; receive a .String STRUCTURE member address; @ of a
                           ; plain string$ is its CONTENT buffer (writes never
@@ -278,6 +272,12 @@ Procedure ToolDocsSearch(IdValue.i, Args.i)
     ProcedureReturn
   EndIf
 
+  DocsIndexEnsure()
+  If Not DocsIndexOk()
+    SendIndexMissing(IdValue)
+    ProcedureReturn
+  EndIf
+
   NewList hits.HitT()
   DocsSearch(query$, library$, limit, hits())
   SendTextResult(IdValue, FormatSearchResults(hits(), query$), #False)
@@ -287,26 +287,24 @@ EndProcedure
 ; pb_command
 ; ---------------------------------------------------------------------------
 Procedure ToolDocsCommand(IdValue.i, Args.i)
-  DocsIndexEnsure()
-  If Not DocsIndexOk()
-    SendIndexMissing(IdValue)
-    ProcedureReturn
-  EndIf
-
   Protected sOut.String
   Protected name$
-  Protected issue$ = ValidateStrArg(Args, "name", 80, #True, @sOut)
+  Protected issue$ = ValidateStrArg(Args, "name", 128, #True, @sOut)
   name$ = sOut\s
   If issue$ <> ""
     SendInvalidParams(IdValue, "pb_command", issue$)
     ProcedureReturn
   EndIf
 
+  DocsIndexEnsure()
+  If Not DocsIndexOk()
+    SendIndexMissing(IdValue)
+    ProcedureReturn
+  EndIf
+
   Protected entry.i = DocsFindCommand(name$)
   If entry = 0
-    ; 0.3.1: reference-page titles resolve too - the index stores their
-    ; file path, so the answer is the full-text URL (success result, not
-    ; the unknown-command error).
+    ; Reference titles and aliases resolve to local text with a source URL.
     Protected refEntry.i = DocsFindReference(name$)
     If refEntry <> 0
       SendTextResult(IdValue, FormatReferenceEntry(refEntry), #False)
@@ -335,14 +333,16 @@ EndProcedure
 ; ---------------------------------------------------------------------------
 ; pb_version (0.3.0) - server / protocol / compiler / docs-index versions.
 ; PB-only tool (added in 0.3.0, on top of the four core tools).
-; Arguments are ignored (schema declares no properties); a version report
-; must answer even when the compiler or the docs index are missing.
+; A version report must answer even when the compiler or docs index are missing.
 ; ---------------------------------------------------------------------------
 Procedure ToolVersion(IdValue.i, Args.i)
   DocsIndexEnsure()
   Protected out$ = #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + ActiveProtocolVersion()
+  out$ + Chr(10) + "Executable: " + ProgramFilename()
+  out$ + Chr(10) + "Source fingerprint: " + #PBMCP_SOURCE$
   Protected home$ = ConfigPbHome()
   Protected pb$ = ConfigVersion()
+  If home$ = "" And pb$ <> "" : home$ = ConfigCompiler() : EndIf
   If home$ = ""
     out$ + Chr(10) + "PureBasic: not found (set PUREBASIC_HOME or install PureBasic)"
   ElseIf pb$ = ""
@@ -355,7 +355,7 @@ Procedure ToolVersion(IdValue.i, Args.i)
       Str(DocsCommandCount()) + " commands, " + Str(DocsReferenceCount()) + " reference pages" + Chr(10) +
       "  " + DocsIndexPath()
   Else
-    out$ + Chr(10) + "Docs index: none — " + DocsIndexDetail()
+    out$ + Chr(10) + "Docs index: none — " + DocsIndexDetail() + Chr(10) + DocsIndexRecoveryHint()
   EndIf
   SendTextResult(IdValue, out$, #False)
 EndProcedure
@@ -374,8 +374,8 @@ Procedure ToolList(IdValue.i)
   ; 1. pb_docs_search
   schema = AddTool(tools, "pb_docs_search", "Search PureBasic docs",
     "Search the PureBasic command reference. Returns command names, library, and one-line summaries. " +
-    "Use before writing any PureBasic code to find real function names; follow up with pb_command for full syntax. " +
-    "PureBasic is not Visual Basic — command and constant names differ from VB/FreeBASIC; search before writing any unfamiliar call.",
+    "Use to discover command names; when the name is known, use pb_command directly. " +
+    "Reuse documentation already retrieved in this session. PureBasic names and flags differ from Visual Basic and FreeBASIC.",
     #True, -1, -1)
   AddStrProp(GetJSONMember(schema, "properties"), "query", ~"Keywords, e.g. \"open window\", \"string\", \"read file\"", 1, 80)
   AddStrProp(GetJSONMember(schema, "properties"), "library", ~"Filter by library name, e.g. \"Window\", \"String\", \"File\"", 1, 40)
@@ -387,9 +387,10 @@ Procedure ToolList(IdValue.i)
   schema = AddTool(tools, "pb_command", "PureBasic command docs",
     "Full documentation for one PureBasic command: exact syntax, parameters, return value, remarks, example, " +
     "supported OS, related commands. Also resolves reference-page titles (Compiler Directives, Includes, " +
-    "migration guides, UserGuide) to their full-text URL. Always check here before using an unfamiliar command.",
+    "migration guides, UserGuide) to bounded local text and its source URL. Older indexes may need rebuilding for local text. " +
+    "Check unfamiliar syntax and flags here; reuse docs already retrieved in this session.",
     #True, -1, -1)
-  AddStrProp(GetJSONMember(schema, "properties"), "name", ~"Exact command name, e.g. \"OpenWindow\" (case-insensitive)", 1, 80)
+  AddStrProp(GetJSONMember(schema, "properties"), "name", ~"Exact command name, e.g. \"OpenWindow\" (case-insensitive)", 1, 128)
   AddRequired(schema, "name")
   FinishSchema(schema)
 
@@ -398,9 +399,9 @@ Procedure ToolList(IdValue.i)
   If Not gHttpMode Or gHttpAllowCompilerTools
   ; 3. pb_check
   schema = AddTool(tools, "pb_check", "Syntax-check PureBasic source",
-    "Syntax-check a PureBasic source file with the real compiler (~350 ms). Returns structured errors with " +
+    "Syntax-check a PureBasic source file with the real compiler and thread-safe runtime enabled. Reports total processing time, errors and compiler warnings with " +
     "line numbers, high-confidence hints on common beginner errors, and best-practice notes (missing " +
-    "EnableExplicit, Global inside procedures, Goto/Gosub). Run after every edit. The selected project " +
+    "EnableExplicit, Global inside procedures, Goto/Gosub). Check each coherent edit batch before delivery. The selected project " +
     "tree is copied to a bounded temporary workspace and the original files are never modified.",
     #True, #False, -1)
   AddStrProp(GetJSONMember(schema, "properties"), "file", "Path to the .pb source file (absolute, or relative to this server's cwd)", 1, 0)
@@ -410,22 +411,22 @@ Procedure ToolList(IdValue.i)
 
   ; 4. pb_run
   schema = AddTool(tools, "pb_run", "Compile and run PureBasic console program",
-    "Compile and run a PureBasic console program, capturing stdout. The agent can verify behavior end-to-end. " +
+    "Compile and run a PureBasic console program with the thread-safe runtime enabled, reporting compiler warnings and capturing stdout. The agent can verify behavior end-to-end. " +
     "Console programs only — a GUI program will block until timeout; use pb_check for GUI code instead. " +
     "Console subsystem; 15 s default timeout. The project tree is copied to a bounded temporary workspace; " +
     "the program runs with the staged copy's entry directory as its working directory, so relative resources " +
-    "and executable-relative DLLs resolve from the copied project; generated files are ephemeral.",
-    #False, #False, #False)
+    "and executable-relative DLLs resolve from the copied project; generated files are ephemeral. Program stdin is closed (EOF).",
+    #False, #True, #True)
   AddStrProp(GetJSONMember(schema, "properties"), "file", "Path to the .pb source file (absolute, or relative to this server's cwd)", 1, 0)
   AddStrProp(GetJSONMember(schema, "properties"), "projectRoot", "Optional project directory to stage; defaults to the entry file's parent", 1, 0)
-  AddArrayProp(GetJSONMember(schema, "properties"), "args", "Arguments passed verbatim to the compiled program")
+  AddArrayProp(GetJSONMember(schema, "properties"), "args", "Program arguments; double quotes, NUL, and newlines are unsupported and rejected")
   AddIntProp(GetJSONMember(schema, "properties"), "timeoutMs", "Run timeout in ms (default 15000, max 60000)", 1000, 60000)
   AddRequired(schema, "file")
   FinishSchema(schema)
 
   ; 5. pb_version - PB-only (added in 0.3.0, after the four core tools)
   schema = AddTool(tools, "pb_version", "Server and PureBasic versions",
-    "Report the server version, MCP protocol version, detected PureBasic compiler version and install path, " +
+    "Report the server version and executable path, MCP protocol version, detected PureBasic compiler version and install path, " +
     "and the docs-index version (which PureBasic help the docs tools answer from). Takes no arguments.",
     #True, -1, -1)
   FinishSchema(schema)
@@ -435,15 +436,52 @@ Procedure ToolList(IdValue.i)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
-; dispatch - metrics live in the compiler handlers now; unknown tool answer:
-; "MCP error -32602: Tool <name> not found"
+; dispatch - validate the call envelope before accessing its members
 ; ---------------------------------------------------------------------------
 Procedure ToolDispatch(IdValue.i, Params.i)
+  If Params = 0 Or JSONType(Params) <> #PB_JSON_Object
+    SendError(IdValue, -32602, "tools/call params must be an object")
+    ProcedureReturn
+  EndIf
   Protected name$ = MemberStr(Params, "name", "")
+  If name$ = ""
+    SendError(IdValue, -32602, "tools/call name must be a non-empty string")
+    ProcedureReturn
+  EndIf
   Protected args.i = GetJSONMember(Params, "arguments")
   If gHttpMode And Not gHttpAllowCompilerTools And (name$ = "pb_check" Or name$ = "pb_run" Or name$ = "pb_version")
     SendTextResult(IdValue, "Tool unavailable in this HTTP profile: " + name$, #True)
     ProcedureReturn
+  EndIf
+  If args And JSONType(args) <> #PB_JSON_Object
+    SendError(IdValue, -32602, "tools/call arguments must be an object")
+    ProcedureReturn
+  EndIf
+  Protected allowed$, key$, k.i, known.i
+  Select name$
+    Case "pb_docs_search" : allowed$ = "query|library|limit"
+    Case "pb_command"     : allowed$ = "name"
+    Case "pb_check"       : allowed$ = "file|projectRoot"
+    Case "pb_run"         : allowed$ = "file|projectRoot|args|timeoutMs"
+    Case "pb_version"     : allowed$ = ""
+    Default
+      SendError(IdValue, -32602, "Tool " + name$ + " not found")
+      ProcedureReturn
+  EndSelect
+  If args And ExamineJSONMembers(args)
+    While NextJSONMember(args)
+      key$ = JSONMemberKey(args)
+      known = #False
+      If allowed$ <> ""
+        For k = 1 To CountString(allowed$, "|") + 1
+          If key$ = StringField(allowed$, k, "|") : known = #True : Break : EndIf
+        Next
+      EndIf
+      If Not known
+        SendInvalidParams(IdValue, name$, "Unknown argument at " + key$)
+        ProcedureReturn
+      EndIf
+    Wend
   EndIf
   Select name$
     Case "pb_docs_search"
@@ -456,7 +494,5 @@ Procedure ToolDispatch(IdValue.i, Params.i)
       ToolRun(IdValue, args)
     Case "pb_version"
       ToolVersion(IdValue, args)
-    Default
-      SendTextResult(IdValue, "MCP error -32602: Tool " + name$ + " not found", #True)
   EndSelect
 EndProcedure

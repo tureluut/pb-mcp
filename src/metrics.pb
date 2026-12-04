@@ -12,14 +12,10 @@
 ;   {"ts":"...","source":"mcp","tool":"pb_check","file":"...","ok":true,
 ;    "errorCount":0,"buckets":[],"durationMs":12}
 ;
-; Timestamp note: records carry local time in ISO form without a zone
-; suffix (PB core has no UTC conversion). JavaScript's Date.parse treats
-; offset-less ISO as LOCAL time, which resolves to the same absolute
-; instant - episode-gap math over the log stays correct.
+; Timestamp note: UTC ISO time with a Z suffix remains unambiguous across
+; machine time zones and daylight-saving changes.
 ;
-; Scope note (plan wording "every tools/call"): ONLY the compiler tools
-; (pb_check, pb_run) are logged - tools/call of the docs tools produce no
-; record (plan section 7).
+; Only compiler tools (pb_check, pb_run) produce metrics records.
 ;
 ; Fire-and-forget rule: a metrics failure must be invisible to the
 ; agent - every failure path returns silently and stdout is never touched.
@@ -27,6 +23,20 @@
 EnableExplicit
 
 #METRICS_SOURCE$ = "mcp"
+#METRICS_LOCK_TIMEOUT_MS = 500
+
+CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+  UseMD5Fingerprint()
+CompilerElse
+  ImportC ""
+    MetricsOpen.l(*path, flags.l, mode.l) As "open"
+    MetricsFlock.l(fd.l, operation.l) As "flock"
+    MetricsWrite.i(fd.l, *buffer, bytes.i) As "write"
+    MetricsClose.l(fd.l) As "close"
+  EndImport
+  #METRICS_OPEN_APPEND = $80000 | $400 | $40 | 1 ; O_CLOEXEC | O_APPEND | O_CREAT | O_WRONLY
+  #METRICS_LOCK_EX_NB = 2 | 4
+CompilerEndIf
 
 ; --- classifier: 21 frozen error-bucket rules ------------------------------
 ; Order is priority (first match wins per message). Patterns are PCRE and
@@ -139,8 +149,7 @@ EndProcedure
 ; not preserve member insertion order; consumers read the frozen field order
 ; ts,source,tool,file,ok,errorCount,buckets,durationMs exactly.
 
-; Escaping (JsonEscape/JsonQ) lives in jsonrpc.pb - hoisted there
-; so the tools/list builders can reuse it too.
+; JsonEscape/JsonQ are shared with the scanner in scan_support.pb.
 Procedure MetricsEnabled()
   ProcedureReturn Bool(GetEnvironmentVariable("PUREBASIC_MCP_NO_METRICS") <> "1")
 EndProcedure
@@ -167,7 +176,7 @@ Procedure MetricsAppend(Tool$, File$, Ok.i, ErrorCount.i, List Buckets$(), Durat
     first = #False
   Wend
   buckets$ + "]"
-  Protected line$ = "{" + JsonQ("ts") + ":" + JsonQ(FormatDate("%yyyy-%mm-%ddT%hh:%ii:%ss", Date()))
+  Protected line$ = "{" + JsonQ("ts") + ":" + JsonQ(FormatDate("%yyyy-%mm-%ddT%hh:%ii:%ss", DateUTC()) + "Z")
   line$ + "," + JsonQ("source") + ":" + JsonQ(#METRICS_SOURCE$)
   line$ + "," + JsonQ("tool") + ":" + JsonQ(Tool$)
   line$ + "," + JsonQ("file") + ":" + JsonQ(File$)
@@ -176,13 +185,51 @@ Procedure MetricsAppend(Tool$, File$, Ok.i, ErrorCount.i, List Buckets$(), Durat
   line$ + "," + JsonQ("buckets") + ":" + buckets$
   line$ + "," + JsonQ("durationMs") + ":" + Str(DurationMs) + "}"
 
-  ; append fire-and-forget: create parent dirs, create-or-append, UTF-8
-  Protected f.i = OpenFile(#PB_Any, path$, #PB_File_Append)
-  If f = 0
-    ConfigEnsureCacheDir()
-    f = OpenFile(#PB_Any, path$, #PB_File_Append)
-  EndIf
-  If f = 0 : ProcedureReturn : EndIf   ; metrics failure stays invisible
-  WriteString(f, line$ + Chr(10), #PB_UTF8)
-  CloseFile(f)
+  ConfigEnsureDirectory(GetPathPart(path$))
+  Protected started.i = ElapsedMilliseconds()
+  CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+    ; Queue writers before the exclusive open so one busy client cannot starve others.
+    Protected name$ = "Local\pbmcp-metrics-" + StringFingerprint(LCase(ResolvePath(path$)), #PB_Cipher_MD5)
+    Protected mutex.i = CreateMutex_(0, #False, @name$), f.i, waited.i
+    If mutex = 0 : ProcedureReturn : EndIf
+    waited = WaitForSingleObject_(mutex, #METRICS_LOCK_TIMEOUT_MS)
+    If waited = #WAIT_OBJECT_0 Or waited = #WAIT_ABANDONED
+      Repeat
+        f = OpenFile(#PB_Any, path$, #PB_File_Append)
+        If f
+          WriteString(f, line$ + Chr(10), #PB_UTF8)
+          CloseFile(f)
+          Break
+        EndIf
+        If ElapsedMilliseconds() - started >= #METRICS_LOCK_TIMEOUT_MS : Break : EndIf
+        Delay(5)
+      ForEver
+      ReleaseMutex_(mutex)
+    EndIf
+    CloseHandle_(mutex)
+  CompilerElse
+    Protected *encoded = UTF8(path$)
+    If *encoded = 0 : ProcedureReturn : EndIf
+    Protected fd.l = MetricsOpen(*encoded, #METRICS_OPEN_APPEND, $1B6)
+    FreeMemory(*encoded)
+    If fd < 0 : ProcedureReturn : EndIf
+    Repeat
+      If MetricsFlock(fd, #METRICS_LOCK_EX_NB) = 0
+        *encoded = UTF8(line$ + Chr(10))
+        If *encoded
+          Protected length.i = StringByteLength(line$ + Chr(10), #PB_UTF8), written.i, bytes.i
+          While written < length
+            bytes = MetricsWrite(fd, *encoded + written, length - written)
+            If bytes <= 0 : Break : EndIf
+            written + bytes
+          Wend
+          FreeMemory(*encoded)
+        EndIf
+        Break
+      EndIf
+      If ElapsedMilliseconds() - started >= #METRICS_LOCK_TIMEOUT_MS : Break : EndIf
+      Delay(5)
+    ForEver
+    MetricsClose(fd)
+  CompilerEndIf
 EndProcedure

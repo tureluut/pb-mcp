@@ -6,11 +6,12 @@ Windows, `pbmcp` on Linux.
 
     pbmcp[.exe]                    the MCP server (stdio, JSON-RPC 2.0; optional
                                    HTTP serve mode, see step 3)
-    index-6.40.json                docs index drop-in (newest index-*.json in
+    index.json                     docs index drop-in (newest index*.json in
                                    the exe's directory wins)
     skills/purebasic/SKILL.md      companion agent skill (recommended)
     README.md                      full documentation
     INSTALL.md                     this file
+    LICENSE                        license text
 
 Verify what you deployed (server, protocol, PureBasic and docs-index
 versions) at any time:
@@ -18,6 +19,12 @@ versions) at any time:
     pbmcp[.exe] version            CLI report, exit 0
 
 or ask the agent to call its `pb_version` tool once connected.
+Use `pbmcp[.exe] --help` (or `-h`) for command-line usage, including HTTP options.
+Source builds also report their Git revision. The `-dirty` suffix includes
+tracked changes made while generating the embedded docs index; `unknown` means
+the build had no Git metadata.
+The CLI and `pb_version` also report a SHA-256 source fingerprint. Source builds
+include it even without Git; direct compiler builds report `unknown`.
 
 ## 1. Requirements
 
@@ -33,6 +40,10 @@ or ask the agent to call its `pb_version` tool once connected.
   On older distros the server itself still runs (build it from source with
   `bash build.sh`), but the compiler tools need a runnable compiler.
 - No Node.js needed — a prebuilt docs index ships in the bundle.
+
+Both compiler tools always enable the thread-safe runtime (`/THREAD` on
+Windows, `--thread` on Linux). Shared application state still needs its own
+synchronization.
 
 ## 2. Point your MCP client at pbmcp
 
@@ -76,26 +87,20 @@ native MCP clients that can attach a bearer `Authorization` header; it is not
 full MCP OAuth authorization/discovery, and browser clients/CORS are not
 supported.
 
-The backend listens only on IPv4 loopback (default port 6817). Create a 32-byte
-random token and its SHA-256 verifier using Node's built-in crypto. Run this
-in PowerShell or bash; copy the token once into the client's secret store and
-keep it out of command history, logs, tickets and process arguments:
+The backend listens only on IPv4 loopback (default port 6817). Generate the
+32-byte token and its SHA-256 verifier in one Node process, using the same
+command in PowerShell, cmd.exe, or bash:
 
-```powershell
-$token = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
-$hash = node -e "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1], 'ascii').digest('hex'))" $token
-# Write the verifier JSON with $hash; provision $token only to the client secret store.
+```text
+node -e "const c=require('node:crypto'),t=c.randomBytes(32).toString('hex');console.log('Client token (copy to the client secret store): '+t);console.log('Verifier JSON (save as auth.json):');console.log(JSON.stringify({clients:[{id:'workstation',tokenSha256:c.createHash('sha256').update(t,'ascii').digest('hex')}]}))"
 ```
 
-```bash
-token=$(node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))")
-hash=$(node -e "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1], 'ascii').digest('hex'))" "$token")
-# Write the verifier JSON with $hash; provision $token only to the client secret store.
-unset token
-```
-
-The token is 64 lowercase hex characters. The file contains only its SHA-256
-of the token's ASCII representation, never the plaintext:
+The command prints the 64-character lowercase token once, followed by verifier
+JSON containing only the SHA-256 of the token's ASCII representation. Copy the
+token directly to the client's secret store and save only the JSON line to
+`auth.json`. The token is generated inside Node, so it does not pass through
+shell variables or command arguments. Treat terminal output and any screen or
+session capture as sensitive while provisioning it.
 
 ```json
 {"clients":[{"id":"workstation","tokenSha256":"<64 lowercase hex characters>"}]}
@@ -218,6 +223,8 @@ queued requests may still time out behind a long-running compile/run (head of
 line blocking), despite the 180-second upstream-header and 200-second gateway
 write limits. These limits do not promise parallel jobs or a strict execution
 wall-clock bound. Backend audit events go to stderr; restrict and rotate them.
+HTTP cancellation notifications receive `202` after the active tool finishes;
+they do not stop its compiler or program. Use stdio for active tool cancellation.
 Gateway access logs are restricted rolling files (10 MiB, five retained) and
 exclude request headers, URI/query and response headers. Do not enable
 `log_credentials` or body logging. Caddy does not need access to the auth file.
@@ -279,7 +286,7 @@ Run Caddy as a separate restricted account using its documented native
 service mechanism; grant it no access to `auth.json`. Allow inbound TCP 443
 and optionally 80 only; block public access to 6817. Verify effective ACLs and
 service-account file access. Set `PBMCP_PRELOAD=0` in both platform recipes
-because of the separate known Windows preload race. Compiler tools are not
+to load documentation lazily. Compiler tools are not
 available by default; use `--allow-compiler-tools` only on an isolated host
 for trusted clients. Compilation can read host files and execute with the
 service account's filesystem/network rights. Authentication and TLS do not
@@ -288,15 +295,34 @@ run this opt-in service with personal/cloud credentials; use a disposable VM or
 container, restricted filesystem and outbound network, or a safer VPN/SSH
 alternative.
 
+Before releasing changes to the HTTPS gateway, run its local integration check
+from a source checkout with stock Caddy installed (Git Bash on Windows):
+
+    CADDY_EXE='C:/path/to/caddy.exe' REQUIRE_HTTP_GATEWAY=1 node --test test/http.test.mjs
+
+Use the native Caddy path on Linux. The check uses loopback connections and a
+temporary local certificate authority, without a public endpoint or hosted CI.
+Setting `REQUIRE_HTTP_GATEWAY=1` makes a missing Caddy executable fail instead
+of skipping gateway coverage.
+
 ## 4. Docs index (optional)
 
-The bundle ships a ready `index-6.40.json`; the docs tools
+The bundle ships a ready `index.json`; the docs tools
 (`pb_docs_search` / `pb_command`) answer from it out of the box.
 
-To switch to a different PureBasic help version, get the matching
-`index-<version>.json` (built once with Node from the official online docs —
-see the build recipe in `README.md`) and drop it next to the binary. The
-newest `index-*.json` in the exe's directory wins; old versions keep working.
+Source builds automatically generate the index from the selected compiler's
+installed help and verify their versions match. After upgrading PureBasic,
+rebuild with `build.cmd` / `bash build.sh`, or regenerate the bundle with
+`make-dist.cmd` / `bash make-dist.sh`, then reconnect the client.
+Compare the connected `pb_version` server version and source revision with
+`dist/pbmcp.exe version` (Linux: `dist/pbmcp version`) to confirm the client is
+running the rebuilt server. An existing process keeps its old version until
+the MCP connection is restarted. Check the `Executable:` line in either report
+to identify the running copy when several installations exist.
+
+To deliberately use a different PureBasic help version, drop its
+`index-<version>.json` next to the binary or set `PUREBASIC_MCP_INDEX`. The
+newest `index*.json` in the exe's directory wins; old versions keep working.
 
 Without any index the server still starts and `pb_check` / `pb_run` work —
 only the docs tools answer with a build hint.
@@ -327,11 +353,12 @@ Claude Code — copy to `~/.claude/skills/purebasic/`. Other clients: drop the
 | `PUREBASIC_MCP_INDEX`        | Pin an explicit docs index file (overrides exe-dir/embedded discovery) |
 | `PUREBASIC_MCP_METRICS`      | Redirect the JSONL metrics file                                        |
 | `PUREBASIC_MCP_NO_METRICS=1` | Disable metrics writes                                                 |
-| `PBMCP_PRELOAD`              | Serve-mode docs-index preload: default on in thread-safe builds (`--thread` Linux), off on the Windows non-TS build; `0` forces off, `1` forces on (heap-corruption hazard on Windows non-TS) |
+| `PBMCP_PRELOAD=1`            | Load documentation synchronously at startup; default/`0` loads it on the first docs call |
 
 The metrics file defaults to `<cache>/purebasic-mcp/metrics.jsonl`, where
 `<cache>` is `%LOCALAPPDATA%` on Windows and `${XDG_CACHE_HOME:-~/.cache}`
 on Linux.
+New records use UTC timestamps with a `Z` suffix; existing records are preserved.
 
 ## Troubleshooting
 
@@ -364,10 +391,11 @@ on Linux.
   alone.
 - **Docs tools answer with an index hint** — no usable index found; drop an
   `index-<version>.json` next to the binary or set `PUREBASIC_MCP_INDEX`.
-- **Index out of date after a PureBasic upgrade** — build the matching
-  `index-<version>.json` (see `README.md`) and drop it next to the binary;
-  it is selected automatically (newest by mtime), and old versions keep
-  working.
+- **Index out of date after a PureBasic upgrade** — rebuild the server or
+  distribution from source (see `README.md`). The build uses the installed
+  help automatically and rejects a compiler/help version mismatch. Check for
+  an old `PUREBASIC_MCP_INDEX` override or extra `index*.json` drop-in if
+  `pb_version` still reports another version.
 
 ---
 

@@ -6,23 +6,17 @@
 ; never the globals, so first use costs one ~60 ms /VERSION spawn and later
 ; uses are free (process-lifetime cache, same pattern as the docs index).
 ;
-; Capability flags (evidence: mcp-pb-spike-640 probe + RESULTS-6.40.md):
+; Banner filtering:
 ;   capBannerFilter      5.73 prints a "PureBasic x.y ..." banner line on
 ;                        every compiler run and must filter it; 6.40 success
 ;                        output is totally silent, so the filter is a no-op.
 ;                        Kept as a no-op shim so 5.73 fallback still works.
-;   capVersionExitCode   6.40 `/VERSION` prints the banner but EXITS 1. The
-;                        exit code of /VERSION must therefore never be
-;                        interpreted - we parse stdout only.
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header).
 ; ---------------------------------------------------------------------------
 EnableExplicit
 
-; --- OS layer (Linux port Phase 1) ------------------------------------------
-; One source tree, thin per-OS branches (CompilerIf / CompilerSelect). The
-; Windows values are the reference; every Linux value traces to the Phase 0
-; spike notes in PORTING-LINUX.md. Windows behavior is byte-identical.
+; --- OS-specific paths and compiler switches -------------------------------
 CompilerSelect #PB_Compiler_OS
   CompilerCase #PB_OS_Windows
     #PathSep$    = "\"
@@ -31,15 +25,17 @@ CompilerSelect #PB_Compiler_OS
     #ProgReadFmt = #PB_Ascii       ; compiler output follows the console code page
     #SW_VERSION$ = "/VERSION"      ; "/"-switches are the documented Windows form
     #SW_CHECK$   = "/CHECK"
+    #SW_THREAD$  = "/THREAD"
     #SW_CONSOLE$ = "/CONSOLE"
     #SW_EXE$     = "/EXE"
   CompilerCase #PB_OS_Linux
     #PathSep$    = "/"
     #BinName$    = "pbmcp"
     #ExeSuffix$  = ""              ; executed output carries no extension
-    #ProgReadFmt = #PB_UTF8        ; Linux compiler output is UTF-8 (spike 0.8)
-    #SW_VERSION$ = "--version"     ; "/"-switches do not exist on Linux (spike 0.1)
+    #ProgReadFmt = #PB_UTF8        ; Linux compiler output is UTF-8
+    #SW_VERSION$ = "--version"     ; "/"-switches do not exist on Linux
     #SW_CHECK$   = "--check"
+    #SW_THREAD$  = "--thread"
     #SW_CONSOLE$ = "--console"
     #SW_EXE$     = "--output"      ; /EXE has no Linux equivalent
 CompilerEndSelect
@@ -58,8 +54,7 @@ Global gConfigReady.i = #False
 Global gPbHome$       = ""
 Global gCompilerPath$ = ""
 Global gPbVersion$    = ""
-Global gCapBannerFilter.i    = #True   ; conservative defaults until init:
-Global gCapVersionExitCode.i = #True   ; filter on, never trust exit codes
+Global gCapBannerFilter.i = #True   ; conservative default until init
 
 ; --- version detect (shared: config discovery + index builder) -------------
 ; Spawns <compilerPath> with the version switch, drains stdout with a timeout
@@ -67,20 +62,32 @@ Global gCapVersionExitCode.i = #True   ; filter on, never trust exit codes
 ; on purpose (6.40 /VERSION exits 1). Returns "" when detection fails.
 Procedure.s ConfigDetectVersion(compilerPath$)
   Protected p.i = RunProgram(compilerPath$, #SW_VERSION$, "",
-                             #PB_Program_Open | #PB_Program_Read | #PB_Program_Hide)
+                             #PB_Program_Open | #PB_Program_Read | #PB_Program_Write | #PB_Program_Hide)
   If p = 0 : ProcedureReturn "" : EndIf
+  WriteProgramData(p, #PB_Program_Eof, 0)
   Protected out$ = "", t0.i = ElapsedMilliseconds()
-  While ProgramRunning(p) And ElapsedMilliseconds() - t0 < #VERSION_TIMEOUT_MS
-    If AvailableProgramOutput(p)
-      out$ + ReadProgramString(p, #ProgReadFmt) + Chr(10)
-    Else
-      Delay(5)
-    EndIf
-  Wend
+  Protected *buffer = AllocateMemory(65536), kept.i, available.i, n.i
+  If *buffer
+    Repeat
+      PollControlMessages()
+      If gRequestCancelled : Break : EndIf
+      available = AvailableProgramOutput(p)
+      If available > 0
+        If available > 65536 - kept : available = 65536 - kept : EndIf
+        n = ReadProgramData(p, *buffer + kept, available)
+        If n <= 0 : Break : EndIf
+        kept + n
+        If kept = 65536 : Break : EndIf
+      ElseIf Not ProgramRunning(p)
+        Break
+      Else
+        Delay(5)
+      EndIf
+    Until ElapsedMilliseconds() - t0 >= #VERSION_TIMEOUT_MS
+    If kept > 0 : out$ = PeekS(*buffer, kept, #ProgReadFmt | #PB_ByteLength) : EndIf
+    FreeMemory(*buffer)
+  EndIf
   If ProgramRunning(p) : KillProgram(p) : EndIf
-  While AvailableProgramOutput(p)   ; drain what is left after exit
-    out$ + ReadProgramString(p, #ProgReadFmt) + Chr(10)
-  Wend
   CloseProgram(p)
 
   Protected version$ = ""
@@ -98,21 +105,23 @@ EndProcedure
 
 ; --- accessors (each implies ConfigInit) -----------------------------------
 Procedure ConfigInit()
-  If gConfigReady : ProcedureReturn : EndIf
+  If gConfigReady Or gRequestCancelled : ProcedureReturn : EndIf
   gConfigReady = #True   ; set first: no re-entrancy on failure paths
 
   CompilerSelect #PB_Compiler_OS
     CompilerCase #PB_OS_Windows
-      ; candidate list, plan order: PUREBASIC_HOME > Program Files (x86) >
+      ; Discovery order: PUREBASIC_HOME > Program Files (x86) >
       ; Program Files > C:\PureBasic > per-user install. The last entry is
       ; PB 6.40's default per-user install location (and where build.cmd looks
       ; on this machine).
       Protected NewList candidates$()
       Protected env$ = GetEnvironmentVariable("PUREBASIC_HOME")
       Protected lad$ = GetEnvironmentVariable("LOCALAPPDATA")
+      Protected pf86$ = GetEnvironmentVariable("ProgramFiles(x86)")
+      Protected pf$ = GetEnvironmentVariable("ProgramFiles")
       If env$ <> "" : AddElement(candidates$()) : candidates$() = env$ : EndIf
-      AddElement(candidates$()) : candidates$() = "C:\Program Files (x86)\PureBasic"
-      AddElement(candidates$()) : candidates$() = "C:\Program Files\PureBasic"
+      If pf86$ <> "" : AddElement(candidates$()) : candidates$() = pf86$ + "\PureBasic" : EndIf
+      If pf$ <> "" : AddElement(candidates$()) : candidates$() = pf$ + "\PureBasic" : EndIf
       AddElement(candidates$()) : candidates$() = "C:\PureBasic"
       If lad$ <> ""
         AddElement(candidates$())
@@ -136,7 +145,7 @@ Procedure ConfigInit()
 
     CompilerCase #PB_OS_Linux
       ; Spike 0.4: no fixed install dir (users unpack anywhere, register.sh
-      ; uses cwd or PUREBASIC_HOME). Candidate list per the plan:
+      ; uses cwd or PUREBASIC_HOME). Discovery order:
       ; PUREBASIC_HOME > ~/purebasic > /opt/purebasic > /usr/local/purebasic,
       ; binary <home>/compilers/pbcompiler (LOWERCASE "compilers" - Linux is
       ; case-sensitive). gcc must be on PATH for linking (compiler's problem,
@@ -166,17 +175,14 @@ Procedure ConfigInit()
   CompilerEndSelect
 
   gPbVersion$ = ConfigDetectVersion(gCompilerPath$)
-
-  ; capability flags from the detected major version (conservative defaults
-  ; when the version string is missing: filter on, exit codes never trusted)
-  Protected major.i = Val(StringField(gPbVersion$, 1, "."))
-  If major >= 6
-    gCapBannerFilter    = #False  ; 6.x success output is silent
-    gCapVersionExitCode = #True   ; 6.40 /VERSION exits 1
-  Else
-    gCapBannerFilter    = #True   ; 5.x prints the banner, exits 0
-    gCapVersionExitCode = #False
+  If gRequestCancelled
+    gConfigReady = #False
+    ProcedureReturn
   EndIf
+
+  ; Older and unknown compilers keep the banner filter; 6.x success is silent.
+  Protected major.i = Val(StringField(gPbVersion$, 1, "."))
+  gCapBannerFilter = Bool(major < 6)
 EndProcedure
 
 Procedure.s ConfigPbHome()
@@ -199,28 +205,19 @@ Procedure ConfigCapBannerFilter()
   ProcedureReturn gCapBannerFilter
 EndProcedure
 
-Procedure ConfigCapVersionExitCode()
-  ConfigInit()
-  ProcedureReturn gCapVersionExitCode
-EndProcedure
-
 ; --- path resolution -------------------------------------------------------
 ; Tool handlers resolve user-supplied paths against the server cwd.
 ; Windows: forward slashes become backslashes, '.' and '..' segments
-; collapse, relative paths anchor at the current directory. UNC paths pass
-; through untouched; drive-relative paths anchor at the cwd's drive.
-; Linux (port Phase 1): leading "/" = absolute, "/" kept, '.'/'..' collapse,
+; collapse, relative paths anchor at the current directory. UNC paths stay
+; beneath their share root; drive-relative paths anchor at the specified drive root.
+; Linux: leading "/" = absolute, "/" kept, '.'/'..' collapse,
 ; relative paths anchor at the cwd; no drive or UNC logic. Tool-facing
 ; semantics on both OSes: absolute paths in, absolute paths out.
 Procedure.s ResolvePath(P$)
   CompilerIf #PB_Compiler_OS = #PB_OS_Linux
-    Protected lroot$ = "", lrest$ = P$
-    If Left(lrest$, 1) = "/"
-      lroot$ = "/"
-      lrest$ = Mid(lrest$, 2)
-    Else
-      lroot$ = GetCurrentDirectory()
-      If Right(lroot$, 1) <> "/" : lroot$ + "/" : EndIf
+    Protected lroot$ = "/", lrest$ = P$
+    If Left(lrest$, 1) <> "/"
+      lrest$ = PathJoin(GetCurrentDirectory(), lrest$)
     EndIf
     ; segment walk: drop empty/".", pop on ".." (same walk as the Windows
     ; branch - golden behavior, separator-swapped only)
@@ -264,14 +261,18 @@ Procedure.s ResolvePath(P$)
       EndIf
     EndIf
   ElseIf Left(s$, 2) = "\\"
-    ProcedureReturn s$              ; UNC - pass through
+    Protected serverEnd.i = FindString(s$, "\", 3), shareEnd.i
+    If serverEnd = 0 : ProcedureReturn s$ : EndIf
+    shareEnd = FindString(s$, "\", serverEnd + 1)
+    If shareEnd = 0 : ProcedureReturn s$ : EndIf
+    root$ = Left(s$, shareEnd)
+    rest$ = Mid(s$, shareEnd + 1)
   ElseIf Left(s$, 1) = "\"
     root$ = Left(GetCurrentDirectory(), 3)   ; \foo -> <cwd drive>\foo
     rest$ = Mid(s$, 2)
   Else
-    root$ = GetCurrentDirectory()
-    If Right(root$, 1) <> "\" : root$ + "\" : EndIf
-    rest$ = s$
+    ; Include cwd's segments so '..' can walk above the starting directory.
+    ProcedureReturn ResolvePath(PathJoin(GetCurrentDirectory(), s$))
   EndIf
   ; segment walk: drop empty/".", pop on ".."
   Protected NewList segs$()
@@ -319,11 +320,11 @@ Procedure.s ConfigCacheDir()
   CompilerEndIf
 EndProcedure
 
-; mkdir -p equivalent for the cache dir (CreateDirectory is single-level;
+; mkdir -p equivalent (CreateDirectory is single-level;
 ; create each missing level, skip existing). Separator-aware: on Windows the
 ; root prefix "X:\" (3 chars) is skipped, on Linux the leading "/" (1 char).
-Procedure ConfigEnsureCacheDir()
-  Protected path$ = ConfigCacheDir()
+Procedure ConfigEnsureDirectory(Dir$)
+  Protected path$ = ResolvePath(Dir$)
   Protected skip.i = 1
   CompilerIf #PB_Compiler_OS = #PB_OS_Windows
     skip = 3   ; skip "X:\"

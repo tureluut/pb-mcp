@@ -6,7 +6,7 @@
 ; The shared pieces (process
 ; runner, project staging, diagnostics parsing, retry) live in tool_check.pb.
 ;
-; Invariants (verified live during the spikes):
+; Invariants:
 ;   - the exe is built with an explicit absolute output-switch path: without
 ;     it 5.73 plain /CONSOLE LAUNCHES the compiled program itself - an orphan
 ;     that keeps running after pbcompiler exits and can lock later compiles
@@ -15,8 +15,8 @@
 ;     the --output spelling (no "/"-switches there).
 ;   - the program runs exactly ONCE, cwd = the staged entry directory
 ;     (relative data files resolve inside the copied project)
-;   - timeout: poll ProgramRunning() at ~15 ms; kill via taskkill /PID /T /F
-;     (whole tree) + KillProgram backstop; panic deadline +10 s
+;   - per-run jobs/groups terminate contained descendants after normal exit or timeout;
+;     Linux children that detach into another group can escape this cleanup
 ;   - the temp tree is always cleaned up, also on the error path
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header).
@@ -31,10 +31,11 @@ Structure RunResultT
   timedOut.i            ; program timeout
   durationMs.i          ; TOTAL wall time (compile + run) - this is what
                         ; the metrics record logs
-  hasRun.i
+  hasRun.i              ; compilation succeeded and execution was attempted
   compileRes.RunResT    ; compiler spawn result (stdout holds diagnostics)
   runRes.RunResT        ; program spawn result (valid when hasRun)
   List compileErrors.DiagT()
+  List compileWarnings.DiagT()
 EndStructure
 
 ; FormatRunResult: exit X · N s / TIMEOUT / COMPILE FAILED.
@@ -47,15 +48,32 @@ Procedure.s FormatRunResult(*res.RunResultT, File$)
     ForEach *res\compileErrors()
       If shown >= 40 : Break : EndIf
       out$ + Chr(10) + "Line " + Str(*res\compileErrors()\line) + ": " + *res\compileErrors()\message
+      If *res\compileErrors()\file <> "" : out$ + " (in " + *res\compileErrors()\file + ")" : EndIf
       shown + 1
     Next
+    out$ + FormatWarnings(*res\compileWarnings())
     If *res\noExecutable
       out$ + Chr(10) + "(compiler reported success but produced no executable)"
+    ElseIf *res\compileRes\spawnFailed
+      out$ + Chr(10) + "Compiler failed to start."
+    ElseIf *res\compileRes\timedOut
+      out$ + Chr(10) + "Compiler timeout after " + Str(#COMPILE_TIMEOUT_MS) + " ms — process killed."
+    ElseIf ListSize(*res\compileErrors()) = 0 And *res\compileRes\exitCode <> 0
+      out$ + Chr(10) + "Compiler exited with code " + Str(*res\compileRes\exitCode) + "."
+    EndIf
+    If DiagnosticsNeedRaw(*res\compileErrors())
+      Protected raw$ = StripCompilerNoise(*res\compileRes\stdout)
+      If raw$ <> "" : out$ + Chr(10) + "--- compiler stdout ---" + Chr(10) + CapText(raw$, 4000) : EndIf
+    EndIf
+    If TrimAll(*res\compileRes\stderr) <> ""
+      out$ + Chr(10) + "--- compiler stderr ---" + Chr(10) + CapText(TrimAll(*res\compileRes\stderr), 4000)
     EndIf
     ProcedureReturn CapText(out$, #RUN_SECTION_CAP)
   EndIf
 
-  If *res\timedOut
+  If *res\runRes\spawnFailed
+    out$ = "PROGRAM FAILED TO START (" + File$ + ")"
+  ElseIf *res\timedOut
     out$ = "TIMEOUT after " + Str(*res\runRes\durationMs) + " ms — process killed (" + File$ + ")"
   Else
     Protected code$ = Str(*res\runRes\exitCode)
@@ -64,15 +82,16 @@ Procedure.s FormatRunResult(*res.RunResultT, File$)
     Protected secs.d = *res\runRes\durationMs / 1000.0
     out$ = "exit " + code$ + " · " + StrD(secs, 1) + " s (" + File$ + ")"
   EndIf
+  out$ + FormatWarnings(*res\compileWarnings())
   out$ + Chr(10) + "--- stdout ---"
-  If TrimAll(*res\runRes\stdout) = ""
+  If *res\runRes\stdout = ""
     out$ + Chr(10) + "(empty)"
   Else
-    out$ + Chr(10) + CapText(TrimAll(*res\runRes\stdout), #RUN_SECTION_CAP)
+    out$ + Chr(10) + CapText(*res\runRes\stdout, #RUN_SECTION_CAP)
   EndIf
-  If TrimAll(*res\runRes\stderr) <> ""
+  If *res\runRes\stderr <> ""
     out$ + Chr(10) + "--- stderr ---"
-    out$ + Chr(10) + CapText(TrimAll(*res\runRes\stderr), 4000)  ; min(RUN_SECTION_CAP, 4000)
+    out$ + Chr(10) + CapText(*res\runRes\stderr, 4000)  ; min(RUN_SECTION_CAP, 4000)
   EndIf
   ProcedureReturn CapText(out$, 18000)
 EndProcedure
@@ -92,12 +111,14 @@ EndProcedure
 ; runConsoleProgram port.
 Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$(), TimeoutMs.i, *res.RunResultT)
   ClearList(*res\compileErrors())
+  ClearList(*res\compileWarnings())
   *res\ok = #False
   *res\compileDurationMs = 0
   *res\noExecutable = #False
   *res\timedOut = #False
   *res\durationMs = 0
   *res\hasRun = #False
+  *res\stagingError = ""
 
   Protected t0.i = ElapsedMilliseconds()
 
@@ -112,7 +133,7 @@ Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$
   ; exe named after the source (hello.pb -> hello + #ExeSuffix$):
   ; friendlier than PureBasic<suffix>, and ProgramFilename() reports
   ; something meaningful. Windows keeps ".exe"; Linux output is extension-less.
-  Protected base$ = GetFilePart(copy\file)
+  Protected base$ = GetFilePart(AbsFile$)
   Protected dot.i = Len(base$)
   If dot > 3 And LCase(Right(base$, 3)) = ".pb" : dot - 3 : EndIf
   Protected runCwd$ = GetPathPart(copy\file)
@@ -128,15 +149,16 @@ Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$
   EndIf
 
   If *res\stagingError = ""
-    CompilerStepWithRetry(CompilerExe$, #SW_CONSOLE$, copy\file, exe$, @*res\compileRes)
+    CompilerStepWithRetry(CompilerExe$, #SW_CONSOLE$, copy\file, exe$, runCwd$, @*res\compileRes)
+    *res\compileRes\stdout = ReplaceString(*res\compileRes\stdout, copy\root, Left(AbsFile$, Len(copy\sourceRoot)))
+    *res\compileRes\stderr = ReplaceString(*res\compileRes\stderr, copy\root, Left(AbsFile$, Len(copy\sourceRoot)))
   EndIf
   *res\compileDurationMs = *res\compileRes\durationMs
-  NewList ignoredWarnings.DiagT()
-  ParseDiagnostics(*res\compileRes\stdout, *res\compileErrors(), ignoredWarnings())
+  ParseDiagnostics(*res\compileRes\stdout, *res\compileErrors(), *res\compileWarnings())
 
-  Protected compileFailed.i = Bool(*res\compileRes\spawnFailed Or *res\compileRes\exitCode <> 0 Or ListSize(*res\compileErrors()) > 0)
+  Protected compileFailed.i = Bool(*res\compileRes\spawnFailed Or *res\compileRes\timedOut Or *res\compileRes\cancelled Or *res\compileRes\exitCode <> 0 Or ListSize(*res\compileErrors()) > 0)
 
-  If compileFailed = #False
+  If *res\stagingError = "" And compileFailed = #False
     ; defense in depth: if the output switch was ignored but the compiler
     ; fell back to its default name in its cwd (the temp dir), use that.
     ; The fallback name follows the per-OS output naming (Windows: the 5.73
@@ -159,7 +181,7 @@ Procedure RunConsoleProgram(CompilerExe$, AbsFile$, ProjectRoot$, List ProgArgs$
   CleanupTempDir(copy\dir)
 
   *res\durationMs = ElapsedMilliseconds() - t0
-  *res\ok = Bool(*res\hasRun And *res\runRes\exitCode = 0 And *res\runRes\timedOut = #False)
+  *res\ok = Bool(*res\hasRun And *res\runRes\exitCode = 0 And *res\runRes\timedOut = #False And *res\runRes\cancelled = #False)
 EndProcedure
 
 ; ---------------------------------------------------------------------------
@@ -198,6 +220,14 @@ Procedure ToolRun(IdValue.i, Args.i)
           SendInvalidParams(IdValue, "pb_run", "Expected string, received " + JsonTypeName(e) + " at args." + Str(k - 1))
           ProcedureReturn
         EndIf
+        If FindString(GetJSONString(e), Chr(34))
+          SendInvalidParams(IdValue, "pb_run", "Double quotes are not supported in program arguments at args." + Str(k - 1))
+          ProcedureReturn
+        EndIf
+        If FindString(GetJSONString(e), Chr(10)) Or FindString(GetJSONString(e), Chr(13))
+          SendInvalidParams(IdValue, "pb_run", "Newlines are not supported in program arguments at args." + Str(k - 1))
+          ProcedureReturn
+        EndIf
         AddElement(progArgs$())
         progArgs$() = GetJSONString(e)
       Next
@@ -232,15 +262,15 @@ Procedure ToolRun(IdValue.i, Args.i)
     SendTextResult(IdValue, res\stagingError, #True)
     ProcedureReturn
   EndIf
+  If gRequestCancelled : ProcedureReturn : EndIf
 
   ; metrics: compile-scoped - runtime exit codes are
   ; behavior, not compile fixes; duration is the TOTAL wall time
-  Protected compiled.i = Bool(ListSize(res\compileErrors()) = 0 And res\noExecutable = #False)
   NewList msgs$()
   NewList buckets$()
   ForEach res\compileErrors() : AddElement(msgs$()) : msgs$() = res\compileErrors()\message : Next
   MetricsClassifyBuckets(msgs$(), buckets$())
-  MetricsAppend("pb_run", abs$, compiled, ListSize(msgs$()), buckets$(), res\durationMs)
+  MetricsAppend("pb_run", abs$, res\hasRun, ListSize(msgs$()), buckets$(), res\durationMs)
 
   SendTextResult(IdValue, FormatRunResult(@res, fileArg$), Bool(Not res\ok))
 EndProcedure

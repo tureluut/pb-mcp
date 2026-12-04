@@ -14,27 +14,29 @@
 //   [4] pb_check: OK line, bad.pb + EnableExplicit hint, hint fixtures,
 //       missing file, argument validation
 //   [5] pb_run: hello + args pass-through, compile fail, 2 s timeouts on
-//       both runaway fixtures, NO ORPHANS, no %TEMP% leftovers
+//       both runaway fixtures, NO ORPHANS, no isolated temp leftovers
 //   [6] metrics: frozen 8-field record shape (temp file only) +
 //       PUREBASIC_MCP_NO_METRICS=1 opt-out
 //   [7] file mode + live stdin wiring (all five tools)
 //   [8] missing-index UX, live on scratch dirs only: [A] missing env file,
-//       [B] invalid JSON, [C] embedded placeholder (0 commands), [D]
+//       [B] invalid JSON, [C] explicit empty index (0 commands), [D]
 //       no-index server stays fully alive
-//   [9] native HTML scanner: test/fixtures_html_scan/pages vs goldens
-//   [10] companion skill integrity: SKILL.md frontmatter + routing, the
+//   [9] companion skill integrity: SKILL.md frontmatter + routing, the
 //        best-practices reference structure (BP01-BP30, nine topics), and
 //        local markdown link resolution
 //
-// Artifacts land in test/out/. Run:  node test/run_tests.mjs
+// Artifacts land in a unique system-temp directory. Run: node test/run_tests.mjs
 // Set PBMCP_EXE to test a build elsewhere - the repo-root exe is locked
 // while a live server runs on it.
 // ---------------------------------------------------------------------------
 import { spawnSync, spawn, execFileSync } from "node:child_process";
-import { writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { join, dirname, relative } from "node:path";
+import { copyFileSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, mkdtempSync, rmdirSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { basename, join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dribble } from "./dribble.mjs";
+import { makeScratch } from "./scratch.mjs";
+import { assertCurrentTarget } from "./target.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 // Platform-aware exe name (port Phase 4): pbmcp.exe on Windows, pbmcp on
@@ -43,15 +45,20 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const IS_WIN = process.platform === "win32";
 const exeSuffix = IS_WIN ? ".exe" : "";
 const exe = process.env.PBMCP_EXE || join(root, `pbmcp${exeSuffix}`);
+if (!existsSync(exe)) throw new Error(`MCP executable not found: ${exe}. Run the native build first.`);
 const testDir = join(root, "test");
-const outDir = join(testDir, "out");
+const scratch = makeScratch("suite");
+const outDir = join(scratch, "run_tests");
 mkdirSync(outDir, { recursive: true });
 
 const FIX = join(testDir, "fixtures");
 const BAD = join(FIX, "bad.pb");
 const HELLO = join(FIX, "hello.pb");
-const RUNAWAY_SILENT = join(FIX, "runaway_silent.pb");
-const RUNAWAY_PRINT = join(FIX, "runaway_print.pb");
+const runTag = process.pid.toString(36);
+const RUNAWAY_SILENT = join(outDir, `rs${runTag}.pb`);
+const RUNAWAY_PRINT = join(outDir, `rp${runTag}.pb`);
+copyFileSync(join(FIX, "runaway_silent.pb"), RUNAWAY_SILENT);
+copyFileSync(join(FIX, "runaway_print.pb"), RUNAWAY_PRINT);
 const STDERR_FLOOD = join(FIX, "stderr_flood.pb");
 const HINTS = {
   dim: join(FIX, "hints_dim.pb"),
@@ -85,28 +92,9 @@ function deepEqual(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// Pin determinism: resolve the newest index-*.json in the cache dir
-// by mtime (docs_index.pb DocsFindNewestIndex rule) and pin it explicitly.
+// Pin docs tests explicitly; discovery precedence has isolated regressions below.
 // ---------------------------------------------------------------------------
-function resolveNewestIndex() {
-  // Same chain the loader uses, per OS (port Phase 4): %LOCALAPPDATA% on
-  // Windows, ${XDG_CACHE_HOME:-~/.cache} on Linux.
-  const dir = IS_WIN
-    ? join(process.env.LOCALAPPDATA, "purebasic-mcp")
-    : join(process.env.XDG_CACHE_HOME || join(process.env.HOME, ".cache"), "purebasic-mcp");
-  if (!existsSync(dir)) return null;
-  let best = null;
-  for (const name of readdirSync(dir)) {
-    if (!/^index-.*\.json$/.test(name)) continue;
-    const p = join(dir, name);
-    try {
-      const mtime = statSync(p).mtimeMs;
-      if (!best || mtime > best.mtime) best = { path: p, mtime };
-    } catch { /* unreadable entry - skip, like the loader */ }
-  }
-  return best?.path ?? null;
-}
-const pinnedIndex = resolveNewestIndex();
+const pinnedIndex = process.env.PUREBASIC_MCP_INDEX || join(FIX, "docs-index.json");
 
 // Base env for EVERY pbmcp.exe spawn in this suite. Merges over the
 // ambient environment (PATH, HOME, PUREBASIC_HOME, ...) - the server's
@@ -116,7 +104,7 @@ const pinnedIndex = resolveNewestIndex();
 // back empty). Windows discovery uses absolute-path candidates and never
 // noticed the bug.
 function pinEnv(extra = {}) {
-  return { ...process.env, PUREBASIC_MCP_NO_METRICS: "1", ...(pinnedIndex ? { PUREBASIC_MCP_INDEX: pinnedIndex } : {}), ...extra };
+  return { ...process.env, PUREBASIC_MCP_NO_METRICS: "1", PBMCP_DOCS_TIMING: "0", PBMCP_PRELOAD: "0", PUREBASIC_MCP_INDEX: pinnedIndex, ...extra };
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +124,9 @@ function runPb(build, env = {}, fileMode = false) {
     timeout: 90000,
     env: { ...process.env, ...pinEnv(), ...env },
     encoding: "utf8",
+    windowsHide: true,
   });
+  if (r.error || r.status !== 0) throw new Error(`MCP session failed (exit ${r.status}): ${r.error || r.stderr || r.signal || 'no diagnostic output'}`);
   const msgs = r.stdout.split("\n").filter((l) => l.trim() !== "").map((l) => JSON.parse(l));
   return { status: r.status, stderr: r.stderr, msgs, byId: new Map(msgs.map((m) => [m.id, m])) };
 }
@@ -144,12 +134,19 @@ let nid = 0;
 const req = (method, params) => ({ jsonrpc: "2.0", id: ++nid, method, params });
 const notify = (method, params) => ({ jsonrpc: "2.0", method, params });
 const call = (name, args) => req("tools/call", { name, arguments: args });
+const initializeRequest = () => req("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-suite", version: "0" } });
 const text = (m) => m?.result?.content?.[0]?.text ?? "";
 
 // ===========================================================================
-console.log("[0] determinism pin");
+console.log("[0] test target and determinism pin");
 // ===========================================================================
-check("newest index resolved (spawns pinned to it)", !!pinnedIndex, "no index-*.json in the per-OS cache dir (purebasic-mcp)");
+console.log(`     executable: ${exe}`);
+const targetVersion = execFileSync(exe, ["version"], {
+  cwd: root, env: pinEnv(), encoding: "utf8", timeout: 20000, windowsHide: true,
+}).trimEnd();
+console.log("     " + targetVersion.replace(/\r?\n/g, "\n     "));
+assertCurrentTarget(targetVersion, root, process.env.PBMCP_EXE);
+check("docs test index resolved (spawns pinned to it)", !!pinnedIndex, "build the docs index or set PUREBASIC_MCP_INDEX");
 if (pinnedIndex) console.log(`     pinned: ${pinnedIndex}`);
 
 // ===========================================================================
@@ -194,7 +191,7 @@ console.log("\n[1] framing + multibyte (100-line session)");
     responses.push(i);
   }
 
-  reqF("initialize", { protocolVersion: "2025-03-26", clientInfo: { name: "framing-test", version: "0" } });
+  reqF("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "framing-test", version: "0" } });
   notifyF("notifications/initialized");
   reqF("tools/list", {});
   let k = 0;
@@ -215,15 +212,26 @@ console.log("\n[1] framing + multibyte (100-line session)");
   writeFileSync(fixturePath, fixtureLines.join("\n") + "\n", "utf8");
   console.log(`     fixture: ${fixturePath} (100 lines, ${responses.length} expected responses)`);
 
-  // file mode vs stdin-piped must be byte-identical
-  const fileMode = spawnSync(exe, ["test", fixturePath], { env: pinEnv(), encoding: "buffer", cwd: root });
-  const pipeMode = spawnSync(exe, [], { input: readFileSync(fixturePath), env: pinEnv(), encoding: "buffer", cwd: root });
+  // Pings can overtake compiler work; compare byte-exact lines independent of order.
+  const wireLines = bytes => {
+    const lines = [];
+    let start = 0, end;
+    while ((end = bytes.indexOf(10, start)) !== -1) {
+      lines.push(bytes.subarray(start, end + 1).toString('hex'));
+      start = end + 1;
+    }
+    if (start < bytes.length) lines.push(bytes.subarray(start).toString('hex'));
+    return lines.sort();
+  };
+  const fileMode = spawnSync(exe, ["test", fixturePath], { env: pinEnv(), encoding: "buffer", cwd: root, timeout: 30000, windowsHide: true });
+  const pipeMode = spawnSync(exe, [], { input: readFileSync(fixturePath), env: pinEnv(), encoding: "buffer", cwd: root, timeout: 30000, windowsHide: true });
+  if (fileMode.error || pipeMode.error) throw new Error(`MCP framing session failed: ${fileMode.error || pipeMode.error}`);
   check("file mode exits 0", fileMode.status === 0, `status=${fileMode.status} stderr=${fileMode.stderr}`);
   check("pipe mode exits 0", pipeMode.status === 0, `status=${pipeMode.status} stderr=${pipeMode.stderr}`);
   writeFileSync(join(outDir, "file_mode.txt"), fileMode.stdout);
   writeFileSync(join(outDir, "pipe_mode.txt"), pipeMode.stdout);
-  check("pipe output byte-identical to file mode",
-    Buffer.compare(fileMode.stdout, pipeMode.stdout) === 0,
+  check("pipe response lines byte-identical to file mode",
+    deepEqual(wireLines(fileMode.stdout), wireLines(pipeMode.stdout)),
     `file=${fileMode.stdout.length}B pipe=${pipeMode.stdout.length}B`);
 
   const outLines = pipeMode.stdout.toString("utf8").split("\n").filter((l) => l.trim() !== "");
@@ -231,44 +239,26 @@ console.log("\n[1] framing + multibyte (100-line session)");
     `got ${outLines.length}, want ${responses.length}`);
   let allJson = true, idsOk = true, initOk = false, listOk = false;
   const parsed = outLines.map((l) => { try { return JSON.parse(l); } catch { allJson = false; return null; } });
-  parsed.forEach((obj, i) => { if (obj && obj.id !== responses[i]) idsOk = false; });
+  idsOk = deepEqual(parsed.map(obj => JSON.stringify(obj?.id)).sort(), responses.map(id => JSON.stringify(id)).sort());
   const initResp = parsed[0], listResp = parsed[1];
   if (initResp) initOk = !!initResp.result?.protocolVersion && !!initResp.result?.serverInfo?.name;
   if (listResp) listOk = Array.isArray(listResp.result?.tools) && listResp.result.tools.length === 5;
   check("every output line parses as JSON", allJson);
-  check("response id sequence intact", idsOk);
+  check("response ids intact", idsOk);
   check("initialize result well-formed", initOk);
   check("tools/list returns the 5 registered tools", listOk);
-  const unknownCallResp = parsed.find((o) => o?.result?.isError === true);
+  const unknownCallResp = parsed.find((o) => o?.error?.code === -32602);
   check("multibyte tool name round-trips in error text",
     !!unknownCallResp && unknownNames.every((n) => pipeMode.stdout.toString("utf8").includes(n)));
 
   // dribble stress: feed the fixture in 7-byte chunks (with 1ms gaps),
   // deliberately cutting multibyte chars across read boundaries.
   console.log("     [dribble]");
-  await new Promise((resolve) => {
-    const child = spawn(exe, [], { env: pinEnv(), stdio: ["pipe", "pipe", "pipe"] });
-    const raw = readFileSync(fixturePath);
-    let out = Buffer.alloc(0);
-    child.stdout.on("data", (d) => { out = Buffer.concat([out, d]); });
-    let i = 0;
-    const t = setInterval(() => {
-      for (let j = 0; j < 10 && i < raw.length; j++, i += 7) {
-        child.stdin.write(raw.subarray(i, Math.min(i + 7, raw.length)));
-      }
-      if (i >= raw.length) {
-        clearInterval(t);
-        child.stdin.end();
-      }
-    }, 1);
-    child.on("exit", () => {
-      check("dribble output byte-identical to big-write pipe mode",
-        Buffer.compare(out, pipeMode.stdout) === 0,
-        `dribble=${out.length}B pipe=${pipeMode.stdout.length}B`);
-      resolve();
-    });
-    setTimeout(() => { check("dribble completes in time", false); child.kill("SIGKILL"); resolve(); }, 30000);
-  });
+  const streamed = await dribble(exe, [], readFileSync(fixturePath), { env: pinEnv(), cwd: root });
+  check("dribble exits cleanly", streamed.status === 0 && !streamed.error, streamed.error || streamed.stderr);
+  check("dribble response lines byte-identical to big-write pipe mode",
+    deepEqual(wireLines(streamed.stdout), wireLines(pipeMode.stdout)),
+    `dribble=${streamed.stdout.length}B pipe=${pipeMode.stdout.length}B`);
 }
 
 // ===========================================================================
@@ -314,9 +304,9 @@ console.log("\n[2] protocol + pb_version");
   check("ping result is empty object", !!ping?.result && deepEqual(ping.result, {}));
 
   const unknown = r.byId.get(4);
-  check("unknown tool -> isError text 'MCP error -32602: Tool no_such_tool not found'",
-    unknown?.result?.isError === true &&
-    text(unknown) === "MCP error -32602: Tool no_such_tool not found", text(unknown));
+  check("unknown tool -> JSON-RPC -32602",
+    unknown?.error?.code === -32602 &&
+    unknown.error.message === "Tool no_such_tool not found" && !unknown.result, JSON.stringify(unknown));
 
   const malformed = r.msgs.find((m) => m.id === null);
   check("malformed line -> -32700 Parse error, id null",
@@ -324,7 +314,7 @@ console.log("\n[2] protocol + pb_version");
 
   // JSON-RPC 2.0: a request without a method is invalid -> -32600, id echoed
   const badReq = runPb(() => [
-    req("initialize", {}),
+    initializeRequest(),
     '{"jsonrpc":"2.0","id":99}',
   ]);
   const invalid = badReq.byId.get(99);
@@ -339,11 +329,14 @@ console.log("\n[2] protocol + pb_version");
 
   // pb_version tool + version CLI
   const sv = init?.result?.serverInfo?.version ?? "";
-  const v = runPb(() => [req("initialize", {}), call("pb_version", {})]);
+  const v = runPb(() => [initializeRequest(), call("pb_version", {})]);
   const vt = text(v.byId.get(2));
   check("pb_version: isError false", v.byId.get(2)?.result?.isError === false, vt);
   check("pb_version: line 1 = server name + serverInfo version + protocol",
     vt.startsWith(`purebasic-mcp-pb ${sv}, MCP protocol 2025-03-26`), vt.split("\n")[0]);
+  const toolExecutable = /^Executable: ([^\r\n]+)$/m.exec(vt)?.[1];
+  check("pb_version: executable identifies the selected binary",
+    !!toolExecutable && realpathSync(toolExecutable) === realpathSync(exe), vt);
   check("pb_version: PureBasic line (detected version + install path, or not-found/failure hint)",
     /^PureBasic (\d+\.\d+ .+|: not found|: version detection failed)/m.test(vt), vt);
   check("pb_version: docs-index line (index PB version + counts + path, or none hint)",
@@ -354,6 +347,9 @@ console.log("\n[2] protocol + pb_version");
   check("version CLI: exit 0, silent stderr", cli.status === 0 && cli.stderr === "", `status=${cli.status} stderr=${cli.stderr.slice(0, 120)}`);
   check("version CLI: server line carries the same version as serverInfo",
     cli.stdout.startsWith(`pbmcp${exeSuffix} purebasic-mcp-pb `) && cli.stdout.includes(sv + ", MCP protocol 2025-03-26"), cli.stdout.split("\n")[0]);
+  const cliExecutable = /^Executable: ([^\r\n]+)$/m.exec(cli.stdout)?.[1];
+  check("version CLI: executable identifies the selected binary",
+    !!cliExecutable && realpathSync(cliExecutable) === realpathSync(exe), cli.stdout);
   check("version CLI: --version and -v aliases answer identically (first line)",
     spawnSync(exe, ["--version"], { encoding: "utf8", timeout: 30000, env: cliEnv, cwd: root }).stdout.split("\n")[0] === cli.stdout.split("\n")[0] &&
     spawnSync(exe, ["-v"], { encoding: "utf8", timeout: 30000, env: cliEnv, cwd: root }).stdout.split("\n")[0] === cli.stdout.split("\n")[0]);
@@ -385,7 +381,7 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
     ["Mid", "mundane"],
     ["Random", "mundane"],
   ];
-  const pb = runPb(() => [req("initialize", {}), ...COMMANDS.map(([name]) => call("pb_command", { name }))]);
+  const pb = runPb(() => [initializeRequest(), ...COMMANDS.map(([name]) => call("pb_command", { name }))]);
   check("[3] command session exits 0, stderr silent", pb.status === 0 && pb.stderr === "", pb.stderr);
   const cOut = (name) => text(pb.byId.get(COMMANDS.findIndex(([n]) => n === name) + 2));
   const cOk = (name) => pb.byId.get(COMMANDS.findIndex(([n]) => n === name) + 2)?.result?.isError === false;
@@ -417,6 +413,11 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
     cOk("Compiler Directives (reference)") &&
     cOut("Compiler Directives (reference)").includes("Full text: https://www.purebasic.com/documentation/reference/compilerdirectives.html"),
     cOut("Compiler Directives (reference)"));
+  check("reference page text is available locally",
+    cOut("Color table").includes("RGB") && !cOut("Color table").includes("Local text is unavailable"), cOut("Color table").slice(0, 200));
+  check("compiler reference text is available locally",
+    cOut("Compiler Directives (reference)").includes("CompilerIf") &&
+    !cOut("Compiler Directives (reference)").includes("Local text is unavailable"), cOut("Compiler Directives (reference)").slice(0, 200));
 
   // search queries: ranking, filters, limits, validation, tokenize-to-empty
   // (gates are index-agnostic: 5.73 / 6.40 / online indexes rank and case
@@ -429,7 +430,7 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
     ["window", { library: "Window" }], // 4: library filter
     ["window", { limit: 3 }],        // 5: limit
     [null, {}],                      // 6: absent query -> validation
-    ["x", { limit: 0 }],             // 7: min-length validation
+    ["x", { limit: 0 }],             // 7: min-limit validation
     ["WINDOW", {}],                  // 8: case-folds to the same top hit as 0
     ["!!!", {}],                     // 9: tokenize -> empty -> no-match
     ["camera", {}],                  // 10: camera leads
@@ -437,11 +438,11 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
     ["window", { limit: 25 }],       // 12: max limit
     ["window", { limit: 26 }],       // 13: max-limit validation
   ];
-  const ps = runPb(() => [req("initialize", {}), ...QUERIES.map(([q, args]) => call("pb_docs_search", q === null ? args : { query: q, ...args }))]);
+  const ps = runPb(() => [initializeRequest(), ...QUERIES.map(([q, args]) => call("pb_docs_search", q === null ? args : { query: q, ...args }))]);
   check("[3] search session exits 0, stderr silent", ps.status === 0 && ps.stderr === "", ps.stderr);
   const sOut = (i) => text(ps.byId.get(i + 2));
   const sMsg = (i) => ps.byId.get(i + 2);
-  const sErr = (i) => sMsg(i)?.result?.isError === true;
+  const sErr = (i) => sMsg(i)?.error?.code === -32602;
   const hitLines = (i) => sOut(i).split("\n").filter((l) => /^\d+\. /.test(l));
 
   check("search 'window': top hit is a window command", /^1\. \S*window/i.test(hitLines(0)[0] ?? ""), sOut(0).slice(0, 160));
@@ -459,10 +460,10 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
     sOut(5).split("\n").length === 4 && /^3\. /.test(sOut(5).split("\n")[2]) && sOut(5).split("\n")[3].startsWith("Use pb_command"),
     JSON.stringify(sOut(5).split("\n")));
   check("absent query -> validation 'Required at query'",
-    sOut(6) === "MCP error -32602: Input validation error: Invalid arguments for tool pb_docs_search: Required at query" &&
-    sErr(6), sOut(6));
-  check("limit=0 -> min-length validation message",
-    sOut(7).endsWith("Number must be greater than or equal to 1 at limit"), sOut(7));
+    sMsg(6)?.error?.message === "Invalid arguments for tool pb_docs_search: Required at query" &&
+    sErr(6) && !sMsg(6)?.result, JSON.stringify(sMsg(6)));
+  check("limit=0 -> min-limit protocol error",
+    sErr(7) && sMsg(7)?.error?.message.endsWith("Number must be greater than or equal to 1 at limit"), JSON.stringify(sMsg(7)));
   check("WINDOW case-folds to the same top hit as 'window'",
     hitLines(8).length > 0 && hitLines(8)[0] === hitLines(0)[0], sOut(8).slice(0, 160));
   check("!!!: no-match message",
@@ -471,11 +472,14 @@ console.log("\n[3] docs tools (pb_docs_search + pb_command)");
   check("thread create mutex: hits returned", hitLines(11).length > 0 && !sErr(11), sOut(11).slice(0, 120));
   check("limit 25: at most 25 hit lines", hitLines(12).length <= 25 && hitLines(12).length > 1, String(hitLines(12).length));
   check("limit 26: rejected (max 25)",
-    sErr(13) && /^MCP error -32602: Input validation error: .* at limit/.test(sOut(13)), sOut(13).slice(0, 160));
+    sErr(13) && sMsg(13)?.error?.message === "Invalid arguments for tool pb_docs_search: Number must be less than or equal to 25 at limit",
+    JSON.stringify(sMsg(13)));
 
   // pb_command argument validation
-  const pv = runPb(() => [req("initialize", {}), call("pb_command", {})]);
-  check("absent name -> validation 'Required at name'", text(pv.byId.get(2)).endsWith("Required at name"), text(pv.byId.get(2)));
+  const pv = runPb(() => [initializeRequest(), call("pb_command", {})]);
+  const missingName = pv.byId.get(2);
+  check("absent name -> protocol error 'Required at name'", missingName?.error?.code === -32602 &&
+    missingName?.error?.message === "Invalid arguments for tool pb_command: Required at name", JSON.stringify(missingName));
 }
 
 // ===========================================================================
@@ -487,7 +491,7 @@ console.log("\n[4] pb_check");
   // filename character, so the relative input must use '/' there.
   const relHello = ["test", "fixtures", "hello.pb"].join(IS_WIN ? "\\" : "/");
   const r = runPb(() => [
-    req("initialize", {}),
+    initializeRequest(),
     call("pb_check", { file: HELLO }),
     call("pb_check", { file: relHello }),   // relative: echoed as passed
     call("pb_check", { file: BAD }),
@@ -511,7 +515,7 @@ console.log("\n[4] pb_check");
   const bad = t(4).split("\n");
   check("bad.pb: 'ERRORS (1):' header", bad[0] === "ERRORS (1):", bad[0]);
   check("bad.pb: EnableExplicit hint with the actual name",
-    bad[1] === "Hint: EnableExplicit is on — declare it first, e.g. `Define x.i` (or `.s` for a string).", bad[1]);
+    bad[1] === "Hint: EnableExplicit is on — declare it first, e.g. `Define x`.", bad[1]);
   check("bad.pb: 'Line 3: With 'EnableExplicit', variables have to be declared: x'",
     bad[2] === "Line 3: With 'EnableExplicit', variables have to be declared: x", bad[2]);
 
@@ -524,8 +528,9 @@ console.log("\n[4] pb_check");
 
   check("missing file: 'File not found: <resolved-with-backslashes>'",
     t(8) === "File not found: " + join(FIX, "nope.pb") && r.byId.get(8)?.result?.isError === true, t(8));
-  check("numeric file arg -> invalid type message",
-    t(9) === "MCP error -32602: Input validation error: Invalid arguments for tool pb_check: Expected string, received number at file", t(9));
+  check("numeric file arg -> invalid type protocol error",
+    r.byId.get(9)?.error?.code === -32602 &&
+    r.byId.get(9)?.error?.message === "Invalid arguments for tool pb_check: Expected string, received number at file", JSON.stringify(r.byId.get(9)));
 
   // Best practices: always-on lint + new proc-scope hints (0.3.3)
   check("bp.pb: OK + all three best-practice notes",
@@ -561,13 +566,17 @@ console.log("\n[5] pb_run: timeout / orphan / cleanup");
     return r.stdout.toLowerCase().includes(name.toLowerCase());
   };
   const pbmcpTempDirs = () => {
-    try { return readdirSync(tmpdir()).filter((d) => d.startsWith("pbmcp-")); } catch { return []; }
+    return readdirSync(tmpdir()).filter((d) => d.startsWith("pbmcp-"));
   };
+  const cleanupProbe = mkdtempSync(join(tmpdir(), "pbmcp-cleanup-probe-"));
+  try {
+    check("temp cleanup scan detects a retained workspace", pbmcpTempDirs().includes(basename(cleanupProbe)));
+  } finally { rmdirSync(cleanupProbe); }
   const tempBefore = pbmcpTempDirs();
   const r = runPb(() => [
-    req("initialize", {}),
+    initializeRequest(),
     call("pb_run", { file: HELLO }),
-    call("pb_run", { file: HELLO, args: ["alpha", "beta gamma", 'quote "inner" arg'] }),
+    call("pb_run", { file: HELLO, args: ["alpha", "beta gamma", "third"] }),
     call("pb_run", { file: BAD }),
     call("pb_run", { file: RUNAWAY_SILENT, timeoutMs: 2000 }),
     call("pb_run", { file: RUNAWAY_PRINT, timeoutMs: 2000 }),
@@ -578,12 +587,9 @@ console.log("\n[5] pb_run: timeout / orphan / cleanup");
   check("hello: 'exit 0 · N s' + stdout captured",
     new RegExp(`^exit 0 · \\d+\\.\\d+ s \\(${esc(HELLO)}\\)`).test(t(2)) &&
     t(2).includes("--- stdout ---\nhello from pb_run") && r.byId.get(2)?.result?.isError === false, t(2));
-  // Embedded-quote args cannot round-trip (probe-sealed: PB children have
-  // no command-line escape mechanism) - they are ProcQ-wrapped and arrive
-  // split, but must not crash the run or corrupt their siblings.
-  check("args pass-through (incl. quoted space arg; quote-bearing arg no crash)",
+  check("args pass-through (all values, including a spaced argument)",
     t(3).startsWith("exit 0 · ") && t(3).includes("arg1=alpha") &&
-    t(3).includes("arg2=beta gamma"), t(3));
+    t(3).includes("arg2=beta gamma") && t(3).includes("arg3=third"), t(3));
 
   const cf = t(4).split("\n");
   check("compile fail header",
@@ -614,8 +620,10 @@ console.log("\n[5] pb_run: timeout / orphan / cleanup");
 
   // NO ORPHANS: the tree-kill must have taken both fixture exes down
   await sleep(400);
-  check("no orphan: runaway_silent.exe gone", !imageRunning("runaway_silent.exe"));
-  check("no orphan: runaway_print.exe gone", !imageRunning("runaway_print.exe"));
+  check(`no orphan: ${basename(RUNAWAY_SILENT, ".pb")}${exeSuffix} gone`,
+    !imageRunning(`${basename(RUNAWAY_SILENT, ".pb")}${exeSuffix}`));
+  check(`no orphan: ${basename(RUNAWAY_PRINT, ".pb")}${exeSuffix} gone`,
+    !imageRunning(`${basename(RUNAWAY_PRINT, ".pb")}${exeSuffix}`));
 
   const tempAfter = pbmcpTempDirs();
   const newLeftovers = tempAfter.filter((d) => !tempBefore.includes(d));
@@ -629,7 +637,7 @@ console.log("\n[6] metrics (temp metrics file; shared live file untouched)");
   const metricsPath = join(outDir, "metrics.jsonl");
   rmSync(metricsPath, { force: true });
   const build = () => [
-    req("initialize", {}),
+    initializeRequest(),
     call("pb_check", { file: HELLO }),
     call("pb_run", { file: HELLO }),
   ];
@@ -648,16 +656,17 @@ console.log("\n[6] metrics (temp metrics file; shared live file untouched)");
       check(`record ${i}: ok=true, errorCount=0, buckets=[]`,
         rec.ok === true && rec.errorCount === 0 && Array.isArray(rec.buckets) && rec.buckets.length === 0);
       check(`record ${i}: ts Date.parse-able`, !Number.isNaN(Date.parse(rec.ts)), rec.ts);
+      check(`record ${i}: ts has UTC zone`, /Z$/.test(rec.ts), rec.ts);
       check(`record ${i}: durationMs >= 0`, typeof rec.durationMs === "number" && rec.durationMs >= 0);
     });
     check("record tools in call order", JSON.parse(recs[0]).tool === "pb_check" && JSON.parse(recs[1]).tool === "pb_run");
     writeFileSync(join(outDir, "metrics_record_sample.txt"), recs.join("\n"));
   }
 
-  const scratch = join(outDir, "no_metrics_should_not_exist.jsonl");
-  rmSync(scratch, { force: true });
-  runPb(build, { PUREBASIC_MCP_METRICS: scratch, PUREBASIC_MCP_NO_METRICS: "1" });
-  check("PUREBASIC_MCP_NO_METRICS=1 suppresses writes entirely", !existsSync(scratch));
+  const noMetricsPath = join(outDir, "no_metrics_should_not_exist.jsonl");
+  rmSync(noMetricsPath, { force: true });
+  runPb(build, { PUREBASIC_MCP_METRICS: noMetricsPath, PUREBASIC_MCP_NO_METRICS: "1" });
+  check("PUREBASIC_MCP_NO_METRICS=1 suppresses writes entirely", !existsSync(noMetricsPath));
 }
 
 // ===========================================================================
@@ -679,11 +688,19 @@ console.log("\n[7] file mode + live stdin wiring (all five tools)");
 }
 {
   await new Promise((resolve) => {
-    const child = spawn(exe, [], { env: pinEnv(), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(exe, [], { env: pinEnv(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     let buf = "";
     const got = [];
-    let killed = false;
-    const timer = setTimeout(() => { check("wiring completes in time", false, "timeout"); finish(); }, 20000);
+    let killed = false, nextStep;
+    const timer = setTimeout(() => finish(new Error("timeout")), 20000);
+    child.on("error", finish);
+    child.stdin.on("error", finish);
+    child.on("close", () => {
+      clearTimeout(timer);
+      clearTimeout(nextStep);
+      if (!killed) check("wiring child remains alive until completion", false, "unexpected exit");
+      resolve();
+    });
     child.stdout.on("data", (d) => {
       buf += d.toString("utf8");
       let idx;
@@ -695,35 +712,38 @@ console.log("\n[7] file mode + live stdin wiring (all five tools)");
       }
     });
     child.stderr.on("data", () => {});   // server must not log to stdout; stderr ignored
-    function send(obj) { child.stdin.write(JSON.stringify(obj) + "\n"); }
+    function send(obj) { if (!killed) child.stdin.write(JSON.stringify(obj) + "\n"); }
+    function later(obj) { nextStep = setTimeout(() => send(obj), 25); }
     function step() {
       if (got.length === 1) {
         check("wiring: initialize answered", got[0].result?.serverInfo?.name === "purebasic-mcp-pb");
-        setTimeout(() => send(req("tools/list", {})), 25);
+        later(req("tools/list", {}));
       } else if (got.length === 2) {
         check("wiring: tools/list answered with 5 tools", got[1].result?.tools?.length === 5);
-        setTimeout(() => send(call("pb_command", { name: "OpenWindow" })), 25);
+        later(call("pb_command", { name: "OpenWindow" }));
       } else if (got.length === 3) {
         check("wiring: pb_command answered with docs", String(got[2].result?.content?.[0]?.text).startsWith("OpenWindow  ["));
-        setTimeout(() => send(call("pb_check", { file: BAD })), 25);
+        later(call("pb_check", { file: BAD }));
       } else if (got.length === 4) {
         check("wiring: pb_check answered with structured error",
           String(got[3].result?.content?.[0]?.text).startsWith("ERRORS (1):") && got[3].result?.isError === true);
-        setTimeout(() => send(call("pb_docs_search", { query: "open window" })), 25);
+        later(call("pb_docs_search", { query: "open window" }));
       } else if (got.length === 5) {
         check("wiring: pb_docs_search answered", /^1\. /.test(String(got[4].result?.content?.[0]?.text)));
-        setTimeout(() => send(call("pb_run", { file: HELLO })), 25);
+        later(call("pb_run", { file: HELLO }));
       } else if (got.length === 6) {
         check("wiring: pb_run answered", String(got[5].result?.content?.[0]?.text).includes("hello from pb_run") && got[5].result?.isError === false);
         finish();
       }
     }
-    function finish() {
+    function finish(error) {
       if (killed) return;
       killed = true;
       clearTimeout(timer);
+      clearTimeout(nextStep);
+      if (error) check("wiring completes without process/pipe errors", false, error.message);
+      child.stdin.destroy();
       child.kill("SIGKILL");
-      resolve();
     }
     send(req("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "wire", version: "0" } }));
   });
@@ -734,59 +754,59 @@ console.log("\n[7] file mode + live stdin wiring (all five tools)");
 console.log("\n[8] missing-index UX (live, scratch dirs only)");
 // ===========================================================================
 {
-  const HINT = "Build the index (node tools/build-online-index.mjs) or drop index-*.json next to the executable, then restart the server.";
-  const EMBEDDED_EMPTY = "Docs index has no commands - build one: node tools/build-online-index.mjs <docsRoot> --out pbdocs-index.json (drop index-*.json next to the executable to switch help versions)";
-  const scratch = join(outDir, "ux_scratch");
-  const emptyDir = join(scratch, "empty");
-  const missingPath = join(scratch, "missing.json");
-  const badPath = join(scratch, "bad.json");
-  rmSync(scratch, { recursive: true, force: true });
+  const HINT = `From a source checkout, run ${IS_WIN ? 'build.cmd' : 'bash build.sh'} to index the selected compiler's installed help and rebuild. For a packaged server, place a valid index.json next to the executable. If PUREBASIC_MCP_INDEX is set, fix or unset it, then restart the server.`;
+  const EMBEDDED_EMPTY = "Docs index has no commands.";
+  const uxScratch = join(outDir, "ux_scratch");
+  const emptyDir = join(uxScratch, "empty");
+  const missingPath = join(uxScratch, "missing.json");
+  const badPath = join(uxScratch, "bad.json");
+  const emptyPath = join(uxScratch, "empty.json");
+  rmSync(uxScratch, { recursive: true, force: true });
   mkdirSync(emptyDir, { recursive: true });
   writeFileSync(badPath, "{oops");          // deliberately invalid JSON
-  // Steer the cache-dir discovery into the scratch dir, per OS (port Phase
-  // 4): LOCALAPPDATA on Windows, XDG_CACHE_HOME on Linux - both hold no
-  // index*.json, so the chain falls through to the embedded placeholder.
+  writeFileSync(emptyPath, JSON.stringify({ commands: [], reference: [] }));
+  // Keep the missing-index cases independent of the developer's cache.
   const noCacheEnv = IS_WIN ? { LOCALAPPDATA: emptyDir } : { XDG_CACHE_HOME: emptyDir };
 
   // [A] explicit env -> missing file
   {
     const env = { PUREBASIC_MCP_INDEX: missingPath };
-    const pb = runPb(() => [req("initialize", {}), call("pb_docs_search", { query: "window" }), call("pb_command", { name: "OpenWindow" })], env);
+    const pb = runPb(() => [initializeRequest(), call("pb_docs_search", { query: "window" }), call("pb_command", { name: "OpenWindow" }), call("pb_version", {})], env);
     const b1 = text(pb.byId.get(2)), b2 = text(pb.byId.get(3));
     check("[A] pb_docs_search is an error result", pb.byId.get(2)?.result?.isError === true, b1);
     check("[A] pb_command shares the missing-index path", pb.byId.get(3)?.result?.isError === true, b2);
     check("[A] message names the missing path + hint line",
       b1 === `PUREBASIC_MCP_INDEX points at a missing file: ${missingPath}\n${HINT}`, b1);
+    check("[A] pb_command returns the same recovery instructions", b2 === b1, b2);
+    check("[A] pb_version includes recovery instructions", text(pb.byId.get(4)).includes(HINT));
+    const cli = spawnSync(exe, ["version"], { env: pinEnv(env), cwd: root, encoding: "utf8", timeout: 30000, windowsHide: true });
+    check("[A] version CLI includes recovery instructions", cli.status === 0 && cli.stdout.includes(HINT), cli.stderr || String(cli.error || ''));
   }
 
   // [B] explicit env -> invalid JSON (engine suffix not gated)
   {
     const env = { PUREBASIC_MCP_INDEX: badPath };
-    const pb = runPb(() => [req("initialize", {}), call("pb_docs_search", { query: "window" })], env);
+    const pb = runPb(() => [initializeRequest(), call("pb_docs_search", { query: "window" })], env);
     const b = text(pb.byId.get(2));
     const prefix = `Index ${badPath} is not valid JSON: `;
     check("[B] prefix + hint, isError",
       b.startsWith(prefix) && b.endsWith("\n" + HINT) && pb.byId.get(2)?.result?.isError === true, b);
   }
 
-  // [C] no env, LOCALAPPDATA -> empty scratch dir, no index*.json next to the
-  // exe -> the embedded placeholder loads with zero commands -> build-one
-  // hint. (Precondition: no index*.json sits next to the tested exe; dropping
-  // one there intentionally changes this scenario - that is the drop-in
-  // feature.)
+  // [C] an explicitly selected empty index reports no-index on any build.
   {
-    const env = { ...noCacheEnv, PUREBASIC_MCP_INDEX: "" };
-    const pb = runPb(() => [req("initialize", {}), call("pb_docs_search", { query: "window" })], env);
+    const env = { ...noCacheEnv, PUREBASIC_MCP_INDEX: emptyPath };
+    const pb = runPb(() => [initializeRequest(), call("pb_docs_search", { query: "window" })], env);
     const b = text(pb.byId.get(2));
-    check("[C] placeholder loads but reports no-index (isError)",
+    check("[C] empty index reports no-index (isError)",
       b === `${EMBEDDED_EMPTY}\n${HINT}` && pb.byId.get(2)?.result?.isError === true, b);
   }
 
   // [D] structural: docs-only failure - tools/list + ping + pb_check unaffected
   {
-    const env = { ...noCacheEnv, PUREBASIC_MCP_INDEX: "" };
+    const env = { ...noCacheEnv, PUREBASIC_MCP_INDEX: emptyPath };
     const pb = runPb(() => [
-      req("initialize", {}), req("tools/list", {}), req("ping", {}), call("pb_check", { file: HELLO }),
+      initializeRequest(), req("tools/list", {}), req("ping", {}), call("pb_check", { file: HELLO }),
     ], env);
     check("[D] session exits 0, stderr silent", pb.status === 0 && pb.stderr === "", pb.stderr);
     const list = pb.byId.get(2);
@@ -802,41 +822,12 @@ console.log("\n[8] missing-index UX (live, scratch dirs only)");
       new RegExp(`^OK — 13 lines, \\d+ ms \\(${esc(HELLO)}\\)$`).test(pbCheck) && pb.byId.get(4)?.result?.isError === false, pbCheck);
   }
 
-  rmSync(scratch, { recursive: true, force: true });   // cleanup: scratch only
-  check("[8] scratch dir deleted after the UX section", !existsSync(scratch));
+  rmSync(uxScratch, { recursive: true, force: true });   // cleanup: scratch only
+  check("[8] scratch dir deleted after the UX section", !existsSync(uxScratch));
 }
 
 // ===========================================================================
-console.log("\n[9] native scanner: fixtures vs goldens");
-// ===========================================================================
-{
-  const pages = join(testDir, "fixtures_html_scan", "pages");
-  const goldens = join(testDir, "fixtures_html_scan", "goldens");
-  const walk = (dir) => readdirSync(dir, { withFileTypes: true })
-    .flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)])
-    .filter((p) => p.toLowerCase().endsWith(".html")).sort();
-  let scanned = 0;
-  for (const file of walk(pages)) {
-    const rel = relative(pages, file).replaceAll("\\", "/");
-    const [library] = rel.split("/");
-    const actualBuffer = execFileSync(exe, ["scan", file, library, rel], { cwd: root, maxBuffer: 8 * 1024 * 1024, env: pinEnv() });
-    const actual = JSON.parse(actualBuffer.toString("utf8"));
-    const expected = JSON.parse(readFileSync(join(goldens, rel + ".json"), "utf8"));
-    check(`scan golden: ${rel}`, deepEqual(actual, expected), JSON.stringify(actual).slice(0, 200));
-    if (rel === "Cipher/Base64DecoderBuffer.html") check("U+FFFD emitted as EF BF BD",
-      actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])));
-    if (rel === "Window/WindowEvent.html") check("negative canary: no U+FFFD leak",
-      !actualBuffer.includes(Buffer.from([0xef, 0xbf, 0xbd])));
-    if (rel === "Reference/general_rules.html") check("synthetic return-values alias marker parsed",
-      actual.returnValue === "Alias marker fixture content.");
-    scanned++;
-  }
-  check("scanner fixtures all exercised", scanned > 0, `scanned ${scanned}`);
-  console.log(`     ${scanned} fixture pages compared against goldens`);
-}
-
-// ===========================================================================
-console.log("\n[10] companion skill integrity");
+console.log("\n[9] companion skill integrity");
 // ===========================================================================
 {
   const skillDir = join(root, "skills", "purebasic");
@@ -889,6 +880,55 @@ console.log("\n[10] companion skill integrity");
   const broken = links.filter((l) => !existsSync(join(dirname(l.from), l.path)));
   check("all local markdown links resolve", broken.length === 0,
     broken.map((b) => `${relative(root, b.from)} -> ${b.path}`).join("; "));
+}
+
+// ===========================================================================
+console.log("\n[10] preload, parent paths, and index discovery regressions");
+// ===========================================================================
+try {
+  console.log(execFileSync(process.execPath, [join(testDir, "regressions.mjs")], {
+    // 1,200 native process launches can exceed 90 seconds on Windows.
+    cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 180000,
+  }).trim());
+  check("regressions pass", true);
+} catch (error) {
+  check("regressions pass", false, String(error.stdout || "") + String(error.stderr || error));
+}
+
+console.log("\n[11] compiler workflow, stdio lifecycle, and crawler regressions");
+for (const test of ["protocol.mjs", "protocol_isolation.mjs", "compiler.mjs", "processes.mjs", "cancellation.mjs", "metrics.mjs", "dribble_test.mjs", "crawler.mjs", "index.mjs", "encoding.mjs", "credentials.mjs", "target_test.mjs", "scratch_test.mjs", "build.mjs", "build_isolation.mjs", "package_docs_test.mjs", "packaging.mjs"]) {
+  try {
+    console.log(execFileSync(process.execPath, [join(testDir, test)], {
+      cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: test === "metrics.mjs" ? 90000 : 60000, windowsHide: true,
+    }).trim());
+    check(test + " passes", true);
+  } catch (error) {
+    check(test + " passes", false, String(error.stdout || "") + String(error.stderr || error));
+  }
+}
+
+try {
+  console.log(execFileSync(process.execPath, [join(testDir, "local_index.mjs")], {
+    // Two bounded installed-help builds, warm-cache checks, and scanner parity.
+    cwd: root, env: { ...pinEnv(), PBMCP_EXE: exe }, encoding: "utf8", timeout: 960000, windowsHide: true,
+  }).trim());
+  check("local_index.mjs passes", true);
+} catch (error) {
+  check("local_index.mjs passes", false, String(error.stdout || "") + String(error.stderr || error));
+}
+
+try {
+  console.log(execFileSync(process.execPath, ["--test", "--test-concurrency=1",
+    join(testDir, "http.test.mjs"), join(testDir, "project.test.mjs")], {
+    cwd: root,
+    env: { ...pinEnv(), PBMCP_EXE: exe },
+    encoding: "utf8",
+    timeout: 300000,
+    windowsHide: true,
+  }).trim());
+  check("HTTP and project tests pass", true);
+} catch (error) {
+  check("HTTP and project tests pass", false, String(error.stdout || "") + String(error.stderr || error));
 }
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,15 @@
 ﻿; ---------------------------------------------------------------------------
-; main.pb - pbmcp entry point (PureBasic 6.40 x64; binary name per OS:
+; main.pb - pbmcp entry point (PureBasic 6.x x64; binary name per OS:
 ; pbmcp.exe on Windows, pbmcp on Linux).
 ;
 ;   pbmcp                serve MCP over stdio
+;   pbmcp --help / -h    show command-line usage
 ;   pbmcp version        build + environment report (server/protocol/
 ;   pbmcp --version      PureBasic/docs versions), exit 0 (0.3.3)
 ;   pbmcp scan <html>    parse one command page as JSON
-;   pbmcp test <file>    replay a golden .jsonl session (one msg per line)
-;   pbmcp <file>         same as "test <file>" (spike compatibility)
+;   pbmcp scan-batch <manifest.json>  parse command pages in one process
+;   pbmcp test <file>    replay a .jsonl session (one msg per line)
+;   pbmcp <file>         alias for "test <file>"
 ;   pbmcp http [--port N] --auth-file PATH [--allow-compiler-tools]
 ;                        authenticated localhost Streamable HTTP (MCP 2025-11-25;
 ;                        binds 127.0.0.1 only; default port 6817)
@@ -15,8 +17,8 @@
 ; Author:  Tureluut - https://www.tureluut.be
 ; License: MIT - see LICENSE in the repository root
 ;
-; Build:  build.cmd            (encoding lint + 6.40 compile)
-; Check:  build.cmd check      (6.40 /CHECK on the real tree - authoritative)
+; Build:  build.cmd            (encoding lint + installed-help index + compile)
+; Check:  build.cmd check      (thread-safe /CHECK on the complete source tree)
 ;
 ; Include order matters (single pass): console -> jsonrpc -> config ->
 ; metrics -> docs_index -> tool_check (shared pipeline) -> tool_run -> tools -> http.
@@ -30,10 +32,12 @@ XIncludeFile "config.pb"    ; PB home discovery, /VERSION detect, capability fla
 XIncludeFile "metrics.pb"   ; JSONL metrics (needs config: ConfigCacheDir$, jsonrpc: JsonQ)
 XIncludeFile "docs_index.pb"; index load + search + lookup (needs config, jsonrpc MemberStr)
 XIncludeFile "tool_check.pb"; shared pipeline + pb_check (needs jsonrpc, config, metrics)
-XIncludeFile "tool_run.pb"  ; pb_run (needs tool_check's runner/temp-copy/parsing)
+XIncludeFile "tool_run.pb"  ; pb_run (needs tool_check's runner/temp-output/parsing)
 XIncludeFile "tools.pb"     ; registry + docs handlers (implements the hooks)
 XIncludeFile "html_scan.pb" ; HTML scanner + scan CLI mode
 XIncludeFile "http.pb"      ; optional localhost Streamable HTTP transport
+
+If ProgramParameter(0) = "--job-worker" : End RunJobWorker() : EndIf
 
 Procedure.i ParseHttpOptions(*port.Integer, *authPath.String, *allowCompiler.Integer, *error.String)
   *port\i = #HTTP_DEFAULT_PORT
@@ -116,36 +120,52 @@ If OpenConsole() = 0 : End 1 : EndIf
 
 ; --- version / --version / -v (0.3.3) --------------------------------------
 ; The same facts the pb_version tool reports to agents, on stdout for humans
-; and scripts checking WHICH exe is deployed. ASCII-only: PrintN follows the
-; console code page, unlike the UTF-8 WriteLine protocol channel - em-dashes
-; here would mojibake in cmd.exe. Docs-index
+; and scripts checking WHICH exe is deployed. WriteLine keeps non-ASCII
+; executable/install/index paths intact as UTF-8. Docs-index
 ; info costs the one-shot ~200 ms load; the compiler line costs the usual
 ; one-shot /VERSION spawn (~60 ms). Exit 0 even when PB/index are missing -
 ; a version check must not fail just because the environment is broken.
 Procedure RunVersionMode()
-  PrintN(#BinName$ + " " + #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + #PROTOCOL_VERSION$)
+  WriteLine(#BinName$ + " " + #SERVER_NAME$ + " " + ServerVersionFull() + ", MCP protocol " + #PROTOCOL_VERSION$)
+  WriteLine("Executable: " + ProgramFilename())
+  WriteLine("Source fingerprint: " + #PBMCP_SOURCE$)
   Protected home$ = ConfigPbHome()
   Protected pb$ = ConfigVersion()
+  If home$ = "" And pb$ <> "" : home$ = ConfigCompiler() : EndIf
   If home$ = ""
-    PrintN("PureBasic: not found (set PUREBASIC_HOME or install PureBasic)")
+    WriteLine("PureBasic: not found (set PUREBASIC_HOME or install PureBasic)")
   ElseIf pb$ = ""
-    PrintN("PureBasic: version detection failed - " + home$)
+    WriteLine("PureBasic: version detection failed - " + home$)
   Else
-    PrintN("PureBasic " + pb$ + " - " + home$)
+    WriteLine("PureBasic " + pb$ + " - " + home$)
   EndIf
   DocsIndexEnsure()
   If DocsIndexOk()
-    PrintN("Docs index: PB " + DocsIndexPbVersion() + ", built " + DocsIndexGeneratedAt() + ", " + Str(DocsCommandCount()) + " commands, " + Str(DocsReferenceCount()) + " reference pages")
-    PrintN("  " + DocsIndexPath())
+    WriteLine("Docs index: PB " + DocsIndexPbVersion() + ", built " + DocsIndexGeneratedAt() + ", " + Str(DocsCommandCount()) + " commands, " + Str(DocsReferenceCount()) + " reference pages")
+    WriteLine("  " + DocsIndexPath())
   Else
-    PrintN("Docs index: none - " + DocsIndexDetail())
+    WriteLine("Docs index: none - " + DocsIndexDetail())
+    WriteLine(DocsIndexRecoveryHint())
   EndIf
 EndProcedure
 
 Define arg$ = ProgramParameter(0)
 Define httpPort.Integer, httpError.String, httpAuthPath.String, httpAllowCompiler.Integer
-If arg$ = "scan"
+If arg$ = "--help" Or arg$ = "-h"
+  WriteLine("Usage: " + #BinName$ + " [command]")
+  WriteLine("  (no arguments)       Serve MCP over stdio")
+  WriteLine("  --help, -h           Show this help")
+  WriteLine("  version, --version, -v  Report server, compiler and documentation versions")
+  WriteLine("  test <file.jsonl>    Replay an MCP session; a bare filename is also accepted")
+  WriteLine("  scan <html> [<library> <relfile>]  Parse one command page")
+  WriteLine("  scan-batch <manifest.json>        Parse command pages in manifest order")
+  WriteLine("  http --auth-file <path> [--port N] [--allow-compiler-tools]")
+  WriteLine("    Bind 127.0.0.1 only; port 1-65000 (default 6817). Bearer authentication required.")
+  WriteLine("    Documentation tools only unless --allow-compiler-tools is supplied.")
+ElseIf arg$ = "scan"
   RunScanMode()
+ElseIf arg$ = "scan-batch"
+  RunScanBatchMode()
 ElseIf arg$ = "version" Or arg$ = "--version" Or arg$ = "-v"
   RunVersionMode()
 ElseIf arg$ = "test"
@@ -160,18 +180,14 @@ ElseIf arg$ = "http"
     End 2
   EndIf
   gHttpAllowCompilerTools = httpAllowCompiler\i
-  DocsPreloadStart()
+  If GetEnvironmentVariable("PBMCP_PRELOAD") = "1" : DocsIndexEnsure() : EndIf
   If Not HttpServe(httpPort\i)
-    DocsPreloadStop()
     End 1
   EndIf
 ElseIf arg$ <> ""
   RunFile(arg$)
 Else
-  DocsPreloadStart()   ; background docs-index preload (serve mode only;
-                       ; no-op unless enabled - PBMCP_PRELOAD=0 kills it)
+  If GetEnvironmentVariable("PBMCP_PRELOAD") = "1" : DocsIndexEnsure() : EndIf
   RunStdin()
-  DocsPreloadStop()    ; join the preload worker before teardown (0xC0000005
-                       ; exit race - see docs_index.pb)
 EndIf
 CloseConsole()

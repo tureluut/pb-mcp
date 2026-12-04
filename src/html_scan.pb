@@ -58,10 +58,6 @@ Declare.s HtmlNodeRich(Node.i)
 Declare HtmlCollect(Node.i, Tag$)
 Declare HtmlParseCommand()
 
-Procedure.s HtmlLower(S$)
-  ProcedureReturn LCase(S$)
-EndProcedure
-
 ; Span append. Plain text between entities is copied with one
 ; Mid() per run (FindString locates the next "&") instead of one char per
 ; append - "a$ + b$" copies both operands, so the per-char loop was O(n^2).
@@ -213,6 +209,23 @@ Procedure HtmlParseAttributes(TagText$, *href.String, *size.String)
   Wend
 EndProcedure
 
+Procedure.i HtmlFindRawTextEnd(Start.i, Tag$)
+  Protected pos.i = Start, close.i, boundary.i, c$
+  While pos <= Len(gHtmlSource$)
+    close = FindString(gHtmlSource$, "</", pos)
+    If close = 0 : ProcedureReturn 0 : EndIf
+    boundary = close + Len(Tag$) + 2
+    If boundary <= Len(gHtmlSource$) And LCase(Mid(gHtmlSource$, close, Len(Tag$) + 2)) = "</" + Tag$
+      c$ = Mid(gHtmlSource$, boundary, 1)
+      If c$ = ">" Or c$ = "/" Or c$ = " " Or Asc(c$) = 9 Or Asc(c$) = 10 Or Asc(c$) = 12 Or Asc(c$) = 13
+        ProcedureReturn close
+      EndIf
+    EndIf
+    pos = close + 2
+  Wend
+  ProcedureReturn 0
+EndProcedure
+
 Procedure HtmlParseTree(Html$)
   gHtmlSource$ = ReplaceString(Html$, Chr(13) + Chr(10), Chr(10))
   gHtmlSource$ = ReplaceString(gHtmlSource$, Chr(13), Chr(10))
@@ -220,7 +233,7 @@ Procedure HtmlParseTree(Html$)
   ReDim gHtmlNode.HtmlNodeT(1024)
   HtmlAddNode(-1, 1, "#root", "", "", "")
   Dim stack.i(8192)
-  Protected depth.i = 1, pos.i = 1, lt.i, gt.i, close.i, raw$, tag$, attrs$, i.i, j.i, n.i, nameChar$, selfClose.i, node.i
+  Protected depth.i = 1, pos.i = 1, lt.i, gt.i, close.i, rawEnd.i, raw$, tag$, attrs$, i.i, j.i, n.i, nameChar$, selfClose.i, node.i
   stack(0) = 1
   While pos <= Len(gHtmlSource$)
     lt = FindString(gHtmlSource$, "<", pos)
@@ -268,6 +281,13 @@ Procedure HtmlParseTree(Html$)
         EndIf
       Next
     ElseIf tag$ <> ""
+      If tag$ = "script" Or tag$ = "style"
+        rawEnd = HtmlFindRawTextEnd(gt + 1, tag$)
+        If rawEnd = 0 : Break : EndIf
+        gt = HtmlFindTagEnd(rawEnd + 1)
+        If gt = 0 : Break : EndIf
+        pos = gt + 1 : Continue
+      EndIf
       ; Parse5-lite implicit closes for paragraph, table rows/cells and list items.
       If tag$ = "p" Or tag$ = "address" Or tag$ = "article" Or tag$ = "aside" Or tag$ = "blockquote" Or tag$ = "button" Or tag$ = "center" Or tag$ = "details" Or tag$ = "dir" Or tag$ = "div" Or tag$ = "dl" Or tag$ = "fieldset" Or tag$ = "figcaption" Or tag$ = "figure" Or tag$ = "footer" Or tag$ = "form" Or tag$ = "h1" Or tag$ = "h2" Or tag$ = "h3" Or tag$ = "h4" Or tag$ = "h5" Or tag$ = "h6" Or tag$ = "header" Or tag$ = "hgroup" Or tag$ = "hr" Or tag$ = "listing" Or tag$ = "main" Or tag$ = "menu" Or tag$ = "nav" Or tag$ = "ol" Or tag$ = "pre" Or tag$ = "search" Or tag$ = "section" Or tag$ = "summary" Or tag$ = "table" Or tag$ = "ul"
         For j = depth - 1 To 1 Step -1
@@ -441,8 +461,11 @@ Procedure.i HtmlMarker(Node.i)
 EndProcedure
 
 Procedure HtmlSectionPush(Section.i, Node.i)
-  If Section > 0 And Section <= 8 And gHtmlSectionCount(Section) < 1024
+  If Section > 0 And Section <= 8
     gHtmlSectionCount(Section) + 1
+    If gHtmlSectionCount(Section) > ArraySize(gHtmlSection(), 2)
+      ReDim gHtmlSection(8, gHtmlSectionCount(Section) * 2)
+    EndIf
     gHtmlSection(Section, gHtmlSectionCount(Section)) = Node
   EndIf
 EndProcedure
@@ -524,8 +547,10 @@ Procedure HtmlNormalizeOs(Raw$)
       For osIndex = 1 To gHtmlOsCount
         If LCase(gHtmlOs$(osIndex)) = LCase(part$) : duplicate = #True : Break : EndIf
       Next
-      If Not duplicate And gHtmlOsCount < 100
-        gHtmlOsCount + 1 : gHtmlOs$(gHtmlOsCount) = part$
+      If Not duplicate
+        gHtmlOsCount + 1
+        If gHtmlOsCount > ArraySize(gHtmlOs$()) : ReDim gHtmlOs$(gHtmlOsCount * 2) : EndIf
+        gHtmlOs$(gHtmlOsCount) = part$
       EndIf
     EndIf
   Next
@@ -580,7 +605,9 @@ Procedure HtmlParseCommand()
           If Right(prev$, 1) = "," Or Right(prev$, 1) = "("
             gHtmlSyntax$(gHtmlSyntaxCount) = prev$ + " " + line$
           Else
-            gHtmlSyntaxCount + 1 : gHtmlSyntax$(gHtmlSyntaxCount) = line$
+            gHtmlSyntaxCount + 1
+            If gHtmlSyntaxCount > ArraySize(gHtmlSyntax$()) : ReDim gHtmlSyntax$(gHtmlSyntaxCount * 2) : EndIf
+            gHtmlSyntax$(gHtmlSyntaxCount) = line$
           EndIf
         Else
           gHtmlSyntaxCount = 1 : gHtmlSyntax$(1) = line$
@@ -596,7 +623,9 @@ Procedure HtmlParseCommand()
   For i = 1 To gHtmlSectionCount(#SCAN_EXAMPLE)
     node = gHtmlSection(#SCAN_EXAMPLE, i)
     If gHtmlNode(node)\tag = "pre"
-      gHtmlFoundCount + 1 : gHtmlFound(gHtmlFoundCount) = node
+      gHtmlFoundCount + 1
+      If gHtmlFoundCount > ArraySize(gHtmlFound()) : ReDim gHtmlFound(gHtmlFoundCount + 512) : EndIf
+      gHtmlFound(gHtmlFoundCount) = node
     EndIf
     HtmlCollect(node, "pre")
   Next
@@ -621,10 +650,12 @@ Procedure HtmlParseCommand()
     EndIf
     Protected k.i, t.i, trCount.i, tdCount.i, tableCount.i
     tableCount = gHtmlFoundCount
+    If tableCount > ArraySize(gHtmlTables()) : ReDim gHtmlTables(tableCount) : EndIf
     For k = 1 To tableCount : gHtmlTables(k) = gHtmlFound(k) : Next
     For k = 1 To tableCount
       table = gHtmlTables(k)
       gHtmlFoundCount = 0 : HtmlCollect(table, "tr") : trCount = gHtmlFoundCount
+      If trCount > ArraySize(gHtmlRows()) : ReDim gHtmlRows(trCount) : EndIf
       For t = 1 To trCount : gHtmlRows(t) = gHtmlFound(t) : Next
       For t = 1 To trCount
         tr = gHtmlRows(t)
@@ -637,6 +668,10 @@ Procedure HtmlParseCommand()
           Next
           desc$ = HtmlTrimAll(HtmlCleanText(desc$))
           gHtmlParameterCount + 1
+          If gHtmlParameterCount > ArraySize(gHtmlParameterName$())
+            ReDim gHtmlParameterName$(gHtmlParameterCount * 2)
+            ReDim gHtmlParameterDescription$(gHtmlParameterCount * 2)
+          EndIf
           gHtmlParameterName$(gHtmlParameterCount) = raw$
           gHtmlParameterDescription$(gHtmlParameterCount) = desc$
         EndIf
@@ -655,7 +690,11 @@ Procedure HtmlParseCommand()
         If name$ <> ""
           Protected found.i = #False, x.i
           For x = 1 To gHtmlSeeCount : If gHtmlSeeAlso$(x) = name$ : found = #True : Break : EndIf : Next
-          If Not found : gHtmlSeeCount + 1 : gHtmlSeeAlso$(gHtmlSeeCount) = name$ : EndIf
+          If Not found
+            gHtmlSeeCount + 1
+            If gHtmlSeeCount > ArraySize(gHtmlSeeAlso$()) : ReDim gHtmlSeeAlso$(gHtmlSeeCount * 2) : EndIf
+            gHtmlSeeAlso$(gHtmlSeeCount) = name$
+          EndIf
         EndIf
       EndIf
     Next
@@ -693,15 +732,16 @@ Procedure ScanCommandPage(Path$, Library$, RelFile$)
   n = Lof(f)
   *buffer = AllocateMemory(n + 1)
   If *buffer = 0
-    ConsoleError("pbmcp: cannot allocate " + Str(n + 1) + " bytes for: " + Path$)
     CloseFile(f)
+    ConsoleError("pbmcp: cannot allocate HTML buffer: " + Path$)
     End 1
   EndIf
-  got = 0
-  If n > 0 : got = ReadData(f, *buffer, n) : EndIf
+  Protected bytes.i = 0
+  If n > 0 : bytes = ReadData(f, *buffer, n) : EndIf
   CloseFile(f)
-  If got <> n   ; short read: do not decode n bytes of a partial buffer
-    ConsoleError("pbmcp: short read on HTML file: " + Path$)
+  If bytes <> n
+    FreeMemory(*buffer)
+    ConsoleError("pbmcp: cannot read complete HTML file: " + Path$)
     End 1
   EndIf
   gHtmlSource$ = PeekS(*buffer, n, #PB_UTF8 | #PB_ByteLength)
@@ -710,13 +750,51 @@ Procedure ScanCommandPage(Path$, Library$, RelFile$)
   WriteLine(HtmlCommandJson(Library$, RelFile$))
 EndProcedure
 
+; One unchanged command JSON line per manifest entry, in input order.
+Procedure RunScanBatchMode()
+  Protected path$ = ProgramParameter(1)
+  If JsonHasNul(ReadSourceWhole(path$))
+    ConsoleError("pbmcp: scanner manifest cannot contain NUL strings")
+    End 1
+  EndIf
+  Protected json.i = LoadJSON(#PB_Any, path$)
+  If json = 0
+    ConsoleError("pbmcp: cannot load scanner manifest: " + path$ + " - " + JSONErrorMessage())
+    End 1
+  EndIf
+  Protected entries.i = JSONValue(json), entry.i, i.i, file$, library$, relfile$
+  If JSONType(entries) <> #PB_JSON_Array
+    ConsoleError("pbmcp: scanner manifest must be an array")
+    FreeJSON(json)
+    End 1
+  EndIf
+  For i = 0 To JSONArraySize(entries) - 1
+    entry = GetJSONElement(entries, i)
+    file$ = "" : library$ = "" : relfile$ = ""
+    If JSONType(entry) = #PB_JSON_Object
+      file$ = MemberStr(entry, "path", "")
+      library$ = MemberStr(entry, "library", "")
+      relfile$ = MemberStr(entry, "file", "")
+    EndIf
+    If file$ = "" Or library$ = "" Or relfile$ = ""
+      ConsoleError("pbmcp: scanner entry " + Str(i) + " requires non-empty path, library, and file strings")
+      FreeJSON(json)
+      End 1
+    EndIf
+    ScanCommandPage(file$, library$, relfile$)
+  Next
+  FreeJSON(json)
+EndProcedure
+
+CompilerIf Not Defined(PBMCP_BATCH_SCANNER, #PB_Constant)
 Procedure RunScanMode()
   Protected path$ = ProgramParameter(1), library$ = ProgramParameter(2), relfile$ = ProgramParameter(3)
   If path$ = ""
     ConsoleError("Usage: " + #BinName$ + " scan <html> [<library> <relfile>]")
     End 1
   EndIf
-  If library$ = "" : library$ = GetFilePart(GetPathPart(path$)) : EndIf
+  If library$ = "" : library$ = GetFilePart(RTrim(RTrim(GetPathPart(ResolvePath(path$)), "/"), "\")) : EndIf
   If relfile$ = "" : relfile$ = library$ + "/" + GetFilePart(path$) : EndIf
   ScanCommandPage(path$, library$, relfile$)
 EndProcedure
+CompilerEndIf

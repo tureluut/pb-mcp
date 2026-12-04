@@ -7,11 +7,16 @@ import {
   truncateSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, parse } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeScratch } from "./scratch.mjs";
+import { assertTestTarget } from "./target.mjs";
 
+const inheritedTemp = tmpdir();
+const suiteScratch = makeScratch("project");
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const exe = process.env.PBMCP_EXE || join(repo, `pbmcp${process.platform === "win32" ? ".exe" : ""}`);
+assertTestTarget(exe, repo);
 const env = {
   ...process.env,
   PUREBASIC_MCP_NO_METRICS: "1",
@@ -21,7 +26,7 @@ const tempDirs = () => {
   catch { return []; }
 };
 
-function scratch(prefix) { return mkdtempSync(join(tmpdir(), prefix)); }
+function scratch(prefix) { return mkdtempSync(join(suiteScratch, prefix)); }
 function put(root, path, content) {
   const full = join(root, path);
   mkdirSync(dirname(full), { recursive: true });
@@ -50,6 +55,103 @@ function assertNoOwnedTemps(before, message = "owned pbmcp-* workspaces were cle
   const leftovers = tempDirs().filter((name) => !before.includes(name));
   assert.deepEqual(leftovers, [], `${message}: ${leftovers.join(", ")}`);
 }
+
+test("project-staging: cleanup checks are scoped to the suite temp root", { concurrency: false }, () => {
+  const unrelated = mkdtempSync(join(inheritedTemp, "pbmcp-unrelated-"));
+  try { assert.equal(tempDirs().includes(basename(unrelated)), false); }
+  finally { rmSync(unrelated, { recursive: true, force: true }); }
+});
+
+test("project-safety: UNC normalization and component validation", {
+  skip: process.platform !== "win32" && "Windows UNC path regression",
+}, () => {
+  const source = readFileSync(join(repo, "src/tool_check.pb"), "utf8");
+  const procedure = name => {
+    const match = source.match(new RegExp(`^Procedure\\.[a-z]+ ${name}\\([^]*?^EndProcedure`, "m"));
+    assert.ok(match, `missing production procedure ${name}`);
+    return match[0];
+  };
+  const root = scratch("pb-unc-probe-");
+  const probe = put(root, "probe.pb", '\uFEFF' + String.raw`EnableExplicit
+Global gRequestCancelled.i
+Procedure PollControlMessages() : EndProcedure
+XIncludeFile "${join(repo, "src/config.pb")}"
+Structure ProjectStageT
+  error.s
+EndStructure
+Global probes.i
+Procedure.i ProjectNativeType(Path$, *stage.ProjectStageT)
+  probes + 1
+  Select Path$
+    Case "\\server\share\project", "\\server\share\project\src" : ProcedureReturn 1
+    Case "\\server\share\project\src\main.pb" : ProcedureReturn 0
+    Case "\\server\share\project\link" : ProcedureReturn 3
+  EndSelect
+  *stage\error = "unexpected metadata probe: " + Path$
+  ProcedureReturn -1
+EndProcedure
+${["ProjectNormalizedPath", "ProjectPathWithin", "ProjectIsFilesystemRoot", "ProjectCheckPathComponents"].map(procedure).join("\n")}
+If OpenConsole() = 0 : End 1 : EndIf
+If ResolvePath("\\server\share\project\src\..\main.pb") <> "\\server\share\project\main.pb" : End 2 : EndIf
+If ResolvePath("//server/share/project/./src//../main.pb") <> "\\server\share\project\main.pb" : End 3 : EndIf
+If ResolvePath("\\server\share\..\..\outside") <> "\\server\share\outside" : End 4 : EndIf
+If ProjectPathWithin("\\server\share\project\..\outside\main.pb", "\\server\share\project") : End 5 : EndIf
+If ProjectPathWithin("\\server\share\project-other\main.pb", "\\server\share\project") : End 6 : EndIf
+If Not ProjectIsFilesystemRoot("\\server\share\project\..") : End 7 : EndIf
+Define stage.ProjectStageT
+If Not ProjectCheckPathComponents("\\server\share\project\src\..\src\main.pb", @stage) : PrintN(stage\error) : End 8 : EndIf
+If probes <> 3 : End 9 : EndIf
+stage\error = ""
+If ProjectCheckPathComponents("\\server\share\project\link\main.pb", @stage) : End 10 : EndIf
+If FindString(stage\error, "reparse") = 0 : End 11 : EndIf
+Define malformed$
+Restore InvalidPaths
+Repeat
+  Read.s malformed$
+  If malformed$ = "" : Break : EndIf
+  stage\error = "" : probes = 0
+  If ProjectCheckPathComponents(malformed$, @stage) Or probes <> 0 : PrintN(malformed$) : End 12 : EndIf
+ForEver
+PrintN("UNC paths normalized; only descendants probed; links and malformed paths rejected")
+CloseConsole()
+DataSection
+InvalidPaths:
+Data.s "\\server", "\\server\", "\\\share\project", "\\server\\project", "\\server\.\project", "\\server\..\project", "\\?\C:\project", "\\.\C:\project", ""
+EndDataSection
+`);
+  const result = run(probe);
+  assert.equal(isToolError(result), false, resultText(result));
+  assert.match(resultText(result), /UNC paths normalized; only descendants probed/);
+});
+
+test("project-staging: localhost UNC source keeps includes and runtime writes staged", {
+  skip: process.platform !== "win32" && "Windows UNC integration",
+}, (t) => {
+  const root = scratch("pb-unc-project-");
+  const project = join(root, "project");
+  const file = put(project, "src/main.pb", '\uFEFFEnableExplicit\nXIncludeFile "../shared.pbi"\n' +
+    'If OpenConsole() : PrintN(Str(answer)) : CloseConsole() : EndIf\n' +
+    'Define output.i = CreateFile(#PB_Any, "generated.txt")\nIf output : CloseFile(output) : EndIf\n');
+  put(project, "shared.pbi", "Define answer.i = 42\n");
+  const unc = path => `\\\\localhost\\${parse(path).root[0]}$${path.slice(2)}`;
+  if (!existsSync(unc(file))) {
+    t.skip("The local administrative share is unavailable; deterministic UNC validation was tested separately.");
+    return;
+  }
+  const before = tempDirs();
+  for (const tool of ["pb_check", "pb_run"]) {
+    const result = callTool(tool, { file: unc(project) + "\\src\\..\\src\\main.pb", projectRoot: unc(project) + "\\src\\.." });
+    assert.equal(isToolError(result), false, resultText(result));
+    if (tool === "pb_run") assert.match(resultText(result), /42/);
+  }
+  const outside = put(root, "outside.pb", "EnableExplicit\nEnd\n");
+  const rejected = check(unc(project) + "\\..\\outside.pb", { projectRoot: unc(project) });
+  assert.equal(isToolError(rejected), true, resultText(rejected));
+  assert.match(resultText(rejected), /outside projectRoot/);
+  assert.equal(existsSync(outside), true);
+  assert.equal(existsSync(join(project, "src/generated.txt")), false);
+  assertNoOwnedTemps(before);
+});
 
 test("project-staging: sibling, nested, conditional includes and binary data under Unicode paths", { concurrency: false }, () => {
   const root = scratch("pb-project- ");
@@ -99,6 +201,39 @@ test("project-staging: explicit encompassing root resolves a parent-relative inc
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("project-staging: VCS metadata files and directories are excluded", { concurrency: false }, () => {
+  const root = scratch("pb-vcs-metadata-");
+  try {
+    put(root, ".git", "gitdir: /original/repository/.git/worktrees/example\n");
+    put(root, ".hg", "metadata file\n");
+    put(root, ".svn/entries", "metadata directory\n");
+    put(root, "nested/.git/config", "metadata directory\n");
+    put(root, "nested/.hg/config", "metadata directory\n");
+    put(root, "nested/.svn", "metadata file\n");
+    put(root, ".gitignore", "retained\n");
+    put(root, ".hidden/data.txt", "retained\n");
+    const file = put(root, "main.pb", [
+      "EnableExplicit",
+      ...[".git", ".hg", ".svn", "nested/.git", "nested/.hg", "nested/.svn"].map(
+        (path) => `If FileSize("${path}") <> -1 : End 10 : EndIf`),
+      'If FileSize(".gitignore") < 0 Or FileSize(".hidden/data.txt") < 0 : End 11 : EndIf',
+      'If OpenConsole() : PrintN("VCS metadata excluded") : CloseConsole() : EndIf',
+      "",
+    ].join("\n"));
+    const include = put(root, "include-metadata.pb", 'EnableExplicit\nDataSection\nmetadata:\nIncludeBinary ".git"\nEndDataSection\n');
+    const before = tempDirs();
+    const checked = check(include);
+    assert.equal(isToolError(checked), true, resultText(checked));
+    assert.match(resultText(checked), /\.git/);
+    const result = run(file);
+    assert.equal(isToolError(result), false, resultText(result));
+    assert.match(resultText(result), /VCS metadata excluded/);
+    assert.match(readFileSync(join(root, ".git"), "utf8"), /^gitdir:/);
+    assert.ok(existsSync(join(root, ".svn/entries")), "original metadata stays intact");
+    assertNoOwnedTemps(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("project-safety: invalid roots, entry types and separator-boundary escapes are rejected", { concurrency: false }, () => {
   const root = scratch("pb-safety-roots-");
   try {
@@ -114,6 +249,7 @@ test("project-safety: invalid roots, entry types and separator-boundary escapes 
     }
     const directoryEntry = check(project);
     assert.equal(isToolError(directoryEntry), true, resultText(directoryEntry));
+    assert.match(resultText(directoryEntry), /entry must be a regular file/);
     const escape = check(outside, { projectRoot: project });
     assert.equal(isToolError(escape), true, resultText(escape));
     assertNoOwnedTemps(before);
@@ -140,6 +276,11 @@ test("project-safety: entry-count, byte and depth limits fail without partial wo
       const result = check(join(projectRoot, "main.pb"), { projectRoot });
       assert.equal(isToolError(result), true, `accepted over-limit project ${projectRoot}: ${resultText(result)}`);
     }
+    rmSync(oversized);
+    truncateSync(join(big, "main.pb"), 256 * 1024 * 1024 + 1);
+    const oversizedEntry = check(join(big, "main.pb"));
+    assert.equal(isToolError(oversizedEntry), true, resultText(oversizedEntry));
+    assert.match(resultText(oversizedEntry), /256 MiB regular-file limit/);
     assertNoOwnedTemps(before, "limit failures did not leave partial workspaces");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -192,6 +333,23 @@ test("project-safety: links, dangling links, junctions and special entries are r
     } else {
       t.diagnostic("Windows FIFO coverage is not applicable; the junction case exercises reparse-point rejection.");
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("project-safety: a FIFO entry is rejected before source reading", {
+  skip: process.platform !== "linux" && "Linux FIFO entry regression",
+}, () => {
+  const root = scratch("pb-entry-fifo-");
+  try {
+    const fifo = join(root, "main.pb");
+    const created = spawnSync("mkfifo", [fifo], { encoding: "utf8", timeout: 5000 });
+    assert.ifError(created.error);
+    assert.equal(created.status, 0, created.stderr);
+    const before = tempDirs();
+    const result = callTool("pb_check", { file: fifo }, 3000);
+    assert.equal(isToolError(result), true, resultText(result));
+    assert.match(resultText(result), /entry must be a regular file/);
+    assertNoOwnedTemps(before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -347,6 +505,36 @@ test("project-runtime: executable-relative DLL/assets load from the staged proje
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("project-runtime: Linux helper permissions survive staging", {
+  skip: process.platform !== "linux" && "Linux executable permission regression",
+}, () => {
+  const root = scratch("pb-runtime-permissions-");
+  try {
+    const helper = put(root, "helper.sh", "#!/bin/sh\nprintf 'helper executed\\n'\n");
+    chmodSync(helper, 0o751);
+    const entry = put(root, "main.pb", [
+      "EnableExplicit",
+      "If OpenConsole() = 0 : End 1 : EndIf",
+      'Define attributes.i = GetFileAttributes("helper.sh")',
+      "If attributes <> (#PB_FileSystem_ReadUser | #PB_FileSystem_WriteUser | #PB_FileSystem_ExecUser | #PB_FileSystem_ReadGroup | #PB_FileSystem_ExecGroup | #PB_FileSystem_ExecAll) : End 2 : EndIf",
+      'Define helper.i = RunProgram("./helper.sh", "", GetCurrentDirectory(), #PB_Program_Open | #PB_Program_Read)',
+      "If helper = 0 : End 3 : EndIf",
+      "WaitProgram(helper)",
+      "While AvailableProgramOutput(helper) > 0 : PrintN(ReadProgramString(helper)) : Wend",
+      "Define code.i = ProgramExitCode(helper)",
+      "CloseProgram(helper)",
+      "CloseConsole()",
+      "End code",
+      "",
+    ].join("\n"));
+    const before = tempDirs();
+    const result = run(entry);
+    assert.equal(isToolError(result), false, resultText(result));
+    assert.match(resultText(result), /helper executed/);
+    assertNoOwnedTemps(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("project-runtime: successful and timed-out runs both clean their staged trees", { concurrency: false }, () => {
   const root = scratch("pb-runtime-cleanup-");
   try {
@@ -358,5 +546,45 @@ test("project-runtime: successful and timed-out runs both clean their staged tre
     assert.equal(isToolError(timed), true, resultText(timed));
     assert.match(resultText(timed), /TIMEOUT/i);
     assertNoOwnedTemps(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("project-runtime: cleanup removes runtime junctions without deleting their external targets", {
+  concurrency: false, skip: process.platform !== "win32",
+}, () => {
+  const root = scratch("pb-runtime-junction-");
+  try {
+    const target = join(root, "external target");
+    const sentinel = put(target, "nested/sentinel.txt", "keep external data");
+    const project = join(root, "project");
+    for (const timedOut of [false, true]) {
+      const file = put(project, "main.pb", [
+        "EnableExplicit",
+        "If OpenConsole() = 0 : End 1 : EndIf",
+        'CreateDirectory("generated")',
+        'Define child.i = RunProgram(GetEnvironmentVariable("ComSpec"), "/d /c mklink /J generated\\link " + Chr(34) + "' + target + '" + Chr(34), GetCurrentDirectory(), #PB_Program_Open | #PB_Program_Hide)',
+        "If child = 0 : End 2 : EndIf",
+        "WaitProgram(child)",
+        "Define code.i = ProgramExitCode(child)",
+        "CloseProgram(child)",
+        "If code <> 0 : End 3 : EndIf",
+        'Define localFile.i = CreateFile(#PB_Any, "generated\\readonly.txt")',
+        "If localFile = 0 : End 4 : EndIf",
+        "CloseFile(localFile)",
+        'If Not SetFileAttributes("generated\\readonly.txt", #PB_FileSystem_ReadOnly) : End 5 : EndIf',
+        'If Not SetFileAttributes("generated", #PB_FileSystem_ReadOnly) : End 6 : EndIf',
+        'PrintN("junction ready")',
+        ...(timedOut ? ["Repeat", "  Delay(10)", "ForEver"] : ["CloseConsole()", "End"]),
+        "",
+      ].join("\n"));
+      const before = tempDirs();
+      const result = run(file, { timeoutMs: 1000 }, 30000);
+      assert.equal(isToolError(result), timedOut, resultText(result));
+      assert.match(resultText(result), /junction ready/);
+      if (timedOut) assert.match(resultText(result), /TIMEOUT/);
+      assert.equal(readFileSync(sentinel, "utf8"), "keep external data");
+      assertNoOwnedTemps(before);
+      assert.equal(result.stderr, "");
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -2,22 +2,19 @@
 ; docs_index.pb - docs index consumption: load + keyword search + command
 ; lookup + did-you-mean.
 ;
-; The
-; index schema is FROZEN; the JSON is produced by
+; Schema version 1 includes an optional referenceText map; JSON is produced by
 ; tools/build-online-index.mjs and reaches the server one of two ways:
 ; dropped as index*.json next to the executable (keeps the exe small, makes
 ; switching PureBasic help versions a file copy) or baked into the binary
-; via the DataSection below (self-contained build). The algorithms are
-; frozen - scoring values, tie-breaking and thresholds are ranking-
-; critical (agent-visible), so no "improvements" here (plan section 7).
+; via the DataSection below (self-contained build). Ranking and lookup
+; behavior are covered by test/run_tests.mjs and test/index.mjs.
 ;
 ;   load       resolution order: PUREBASIC_MCP_INDEX env -> newest
 ;              index*.json next to the executable by mtime -> the
 ;              DataSection-embedded index (src/pbdocs-index.json) ->
-;              newest index-*.json in the cache dir; never
-;              throws. An index with zero commands (the committed
-;              placeholder) is reported as "no index" with an actionable
-;              hint instead of a working-but-empty docs tool.
+;              newest index*.json in the cache dir; never
+;              throws. An index with zero commands is reported as "no index"
+;              with an actionable hint.
 ;   search     tokenize (lowercase, split on non [a-z0-9_$#]); name-first
 ;              scoring 100/80/60/40/30/20 for commands, 90/70/50/30 for
 ;              reference pages; library filter excludes reference; sort
@@ -27,33 +24,32 @@
 ;              similarity = 1 - dist/maxLen (+0.2 containment bonus, cap 1);
 ;              suggestions: score > 0.3, top 5. Reference pages resolve by
 ;              exact lowercase title/id (0.3.1) - the index carries their
-;              file path, so the answer is the full-text URL locator.
+;              file path, shared local text, and the source URL.
 ;
 ;   #DOCS_URL_BASE$ + index reference "file" = online full-text URL
 ;              (file values are repo-relative like "reference/foo.html").
 ;
-; Index parse cost is the measured 214.8 ms one-time LoadJSON on the 1.9 MB
-; file (RESULTS-6.40.md) - lazy on first docs tool use, process-lifetime
-; cache.
+; Index loading is lazy on the first docs call and cached for the process lifetime.
 ;
 ; Normalized search records (lowercased fields, flattened
 ; parameters) are built once per process after index validation; DocsSearch
 ; scores them with no JSON traversal and no per-request LCase. Scoring
-; values, tie-breaking and every emitted string are unchanged - golden
-; sessions are the regression gate.
+; values and tie-breaking are checked by the acceptance suite.
 ;
 ; Source-encoding rule: UTF-8 WITH BOM (see console.pb header).
 ; ---------------------------------------------------------------------------
 EnableExplicit
 
 ; --- embedded index (DataSection) ------------------------------------------
-; tools/build-online-index.mjs writes the JSON; copying its output over
-; src/pbdocs-index.json and rebuilding bakes it into the binary. The
-; committed placeholder is an empty-but-valid index so the build never
-; depends on a generated artifact. CatchJSON() reads the raw UTF-8 bytes.
+; Source builds embed a private snapshot; direct compiler checks use the cache.
+; CatchJSON() reads the embedded UTF-8 bytes.
 DataSection
 EmbedIndexStart:
-  IncludeBinary "pbdocs-index.json"
+  CompilerIf Defined(PBMCP_INDEX$, #PB_Constant)
+    IncludeBinary #PBMCP_INDEX$
+  CompilerElse
+    IncludeBinary "pbdocs-index.json"
+  CompilerEndIf
 EmbedIndexEnd:
 EndDataSection
 
@@ -98,6 +94,14 @@ Procedure.s DocsIndexDetail()
   ProcedureReturn gIndexDetail$
 EndProcedure
 
+Procedure.s DocsIndexRecoveryHint()
+  Protected build$ = "bash build.sh"
+  CompilerIf #PB_Compiler_OS = #PB_OS_Windows
+    build$ = "build.cmd"
+  CompilerEndIf
+  ProcedureReturn "From a source checkout, run " + build$ + " to index the selected compiler's installed help and rebuild. For a packaged server, place a valid index.json next to the executable. If PUREBASIC_MCP_INDEX is set, fix or unset it, then restart the server."
+EndProcedure
+
 ; pb_version accessors (raw reads - callers run DocsIndexEnsure first).
 Procedure.s DocsIndexPath()
   ProcedureReturn gIndexPath$
@@ -130,6 +134,15 @@ Procedure.i DocsIndexReference()
   ProcedureReturn GetJSONMember(JSONValue(gIndexJson), "reference")
 EndProcedure
 
+Procedure.s DocsReferenceText(File$)
+  If gIndexJson = 0 : ProcedureReturn "" : EndIf
+  Protected texts.i = GetJSONMember(JSONValue(gIndexJson), "referenceText")
+  If texts And JSONType(texts) = #PB_JSON_Object
+    ProcedureReturn MemberStr(texts, File$, "")
+  EndIf
+  ProcedureReturn ""
+EndProcedure
+
 ; --- process-lifetime normalized search records -----------------------------
 ; Built once at the end of a successful DocsIndexInit: lowercased fields the
 ; warm search path scores with no JSON traversal and no per-request LCase.
@@ -138,7 +151,7 @@ EndProcedure
 ; only. Plain struct members + one flat parameter pair: parameters vary per
 ; command (embedding arrays/lists would mean ~1774 per-element ReDims at
 ; build), and the paramOfs/paramCnt split keeps name/description as separate
-; fields - required by the golden sessions (no substring matches across field
+; fields - required by the search tests (no substring matches across field
 ; boundaries).
 ; A Map would not do here: the scan must visit entries in original index
 ; order (stable ord tie-break) and substring matching cannot use keys.
@@ -218,13 +231,13 @@ Procedure.s DocsExeDir()
   ProcedureReturn GetPathPart(ProgramFilename())
 EndProcedure
 
-; Newest index-*.json in a dir by mtime, or ""
+; Newest index*.json in a dir by mtime, or ""
 Procedure.s DocsFindNewestIndex(Dir$)
   Protected best$ = "", bestDate.i = 0
-  Protected h.i = ExamineDirectory(#PB_Any, Dir$, "index-*.json")
+  Protected h.i = ExamineDirectory(#PB_Any, Dir$, "index*.json")
   If h = 0 : ProcedureReturn "" : EndIf
   While NextDirectoryEntry(h)
-    If DirectoryEntryType(h) = #PB_DirectoryEntry_File
+    If DirectoryEntryType(h) = #PB_DirectoryEntry_File And LCase(GetExtensionPart(DirectoryEntryName(h))) = "json"
       Protected d.i = DirectoryEntryDate(h, #PB_Date_Modified)
       If best$ = "" Or d > bestDate
         bestDate = d
@@ -234,6 +247,59 @@ Procedure.s DocsFindNewestIndex(Dir$)
   Wend
   FinishDirectory(h)
   ProcedureReturn best$
+EndProcedure
+
+Procedure.i DocsStringArrayValid(Value.i)
+  If Value = 0 : ProcedureReturn #True : EndIf
+  If JSONType(Value) <> #PB_JSON_Array : ProcedureReturn #False : EndIf
+  Protected i.i
+  For i = 0 To JSONArraySize(Value) - 1
+    If JSONType(GetJSONElement(Value, i)) <> #PB_JSON_String : ProcedureReturn #False : EndIf
+  Next
+  ProcedureReturn #True
+EndProcedure
+
+Procedure.i DocsEntryValid(Entry.i, Reference.i)
+  If JSONType(Entry) <> #PB_JSON_Object : ProcedureReturn #False : EndIf
+  Protected fields$ = "name|library|file|description|returnValue|remarks|example"
+  Protected required$ = "name"
+  If Reference
+    fields$ = "title|id|file|summary"
+    required$ = "title"
+  EndIf
+  If Trim(MemberStr(Entry, required$, "")) = "" : ProcedureReturn #False : EndIf
+  Protected i.i, value.i, k.i, param.i, field$
+  For i = 1 To CountString(fields$, "|") + 1
+    value = GetJSONMember(Entry, StringField(fields$, i, "|"))
+    If value And JSONType(value) <> #PB_JSON_String : ProcedureReturn #False : EndIf
+  Next
+  If Not Reference
+    If Not DocsStringArrayValid(GetJSONMember(Entry, "syntax")) Or Not DocsStringArrayValid(GetJSONMember(Entry, "os")) Or Not DocsStringArrayValid(GetJSONMember(Entry, "seeAlso"))
+      ProcedureReturn #False
+    EndIf
+    value = GetJSONMember(Entry, "parameters")
+    If value
+      If JSONType(value) <> #PB_JSON_Array : ProcedureReturn #False : EndIf
+      For i = 0 To JSONArraySize(value) - 1
+        param = GetJSONElement(value, i)
+        If JSONType(param) <> #PB_JSON_Object : ProcedureReturn #False : EndIf
+        For k = 1 To 2
+          field$ = StringField("name|description", k, "|")
+          param = GetJSONMember(GetJSONElement(value, i), field$)
+          If param And JSONType(param) <> #PB_JSON_String : ProcedureReturn #False : EndIf
+        Next
+      Next
+    EndIf
+  EndIf
+  ProcedureReturn #True
+EndProcedure
+
+Procedure.i DocsEntriesValid(Entries.i, Reference.i)
+  Protected i.i
+  For i = 0 To JSONArraySize(Entries) - 1
+    If Not DocsEntryValid(GetJSONElement(Entries, i), Reference) : ProcedureReturn #False : EndIf
+  Next
+  ProcedureReturn #True
 EndProcedure
 
 ; Load the index: env pin first, then a drop-in file next to the executable,
@@ -258,41 +324,47 @@ Procedure DocsIndexInit()
   EndIf
 
   Protected tLoad.i
-  Protected j.i
-  If DocsTimingOn() : tLoad = ElapsedMilliseconds() : EndIf
-  If embedded
-    j = CatchJSON(#PB_Any, ?EmbedIndexStart, ?EmbedIndexEnd - ?EmbedIndexStart)
-    path$ = "the embedded index (src/pbdocs-index.json)"
-  Else
-    j = LoadJSON(#PB_Any, path$)
-  EndIf
-  If DocsTimingOn() : gIndexLoadMs = ElapsedMilliseconds() - tLoad : EndIf
-  If j = 0
-    gIndexDetail$ = "Index " + path$ + " is not valid JSON: " + JSONErrorMessage() + " (line " + Str(JSONErrorLine()) + ")"
-    ProcedureReturn
-  EndIf
-
-  Protected root.i = JSONValue(j)
-  Protected cmds.i = GetJSONMember(root, "commands")
-  Protected refs.i = GetJSONMember(root, "reference")
-  If cmds = 0 Or JSONType(cmds) <> #PB_JSON_Array Or refs = 0 Or JSONType(refs) <> #PB_JSON_Array
-    FreeJSON(j)
-    gIndexDetail$ = "Index " + path$ + " failed schema validation: commands/reference arrays missing"
-    ProcedureReturn
-  EndIf
+  Protected j.i, root.i, cmds.i, refs.i
+  Repeat
+    If DocsTimingOn() : tLoad = ElapsedMilliseconds() : EndIf
+    If embedded
+      j = CatchJSON(#PB_Any, ?EmbedIndexStart, ?EmbedIndexEnd - ?EmbedIndexStart)
+      path$ = "the embedded index (src/pbdocs-index.json)"
+    Else
+      j = LoadJSON(#PB_Any, path$)
+    EndIf
+    If DocsTimingOn() : gIndexLoadMs + ElapsedMilliseconds() - tLoad : EndIf
+    If j = 0
+      gIndexDetail$ = "Index " + path$ + " is not valid JSON: " + JSONErrorMessage() + " (line " + Str(JSONErrorLine()) + ")"
+    Else
+      root = JSONValue(j)
+      cmds = 0 : refs = 0
+      If JSONType(root) = #PB_JSON_Object
+        cmds = GetJSONMember(root, "commands")
+        refs = GetJSONMember(root, "reference")
+      EndIf
+      If cmds = 0 Or JSONType(cmds) <> #PB_JSON_Array Or refs = 0 Or JSONType(refs) <> #PB_JSON_Array
+        gIndexDetail$ = "Index " + path$ + " failed schema validation: commands/reference arrays missing"
+      ElseIf JSONArraySize(cmds) = 0
+        gIndexDetail$ = "Docs index has no commands."
+      ElseIf Not DocsEntriesValid(cmds, #False) Or Not DocsEntriesValid(refs, #True)
+        gIndexDetail$ = "Index " + path$ + " failed schema validation: invalid command or reference entry"
+      Else
+        Break
+      EndIf
+      FreeJSON(j)
+    EndIf
+    ; Only an unusable embedded index falls back; selected files keep their errors.
+    If Not embedded : ProcedureReturn : EndIf
+    path$ = DocsFindNewestIndex(ConfigCacheDir())
+    If path$ = "" : ProcedureReturn : EndIf
+    embedded = #False
+  ForEver
 
   ; byName map: lowercase name -> index; duplicates overwrite, so the LAST
   ; entry wins.
   gCmdCount = JSONArraySize(cmds)
   gRefCount = JSONArraySize(refs)
-  If gCmdCount = 0
-    ; The committed placeholder (or an index built from an empty tree):
-    ; report as no-index with the build hint instead of a working-but-empty
-    ; docs tool - the tool-level missing-index UX keys off gIndexOk.
-    FreeJSON(j)
-    gIndexDetail$ = "Docs index has no commands - build one: node tools/build-online-index.mjs <docsRoot> --out pbdocs-index.json (drop index-*.json next to the executable to switch help versions)"
-    ProcedureReturn
-  EndIf
   ClearMap(gByName())
   Protected i.i, e.i
   For i = 0 To gCmdCount - 1
@@ -324,97 +396,8 @@ Procedure DocsIndexInit()
   EndIf
 EndProcedure
 
-; ---------------------------------------------------------------------------
-; Background-thread index preload.
-;
-; Goal: the first docs call in a fresh serve process lands warm (~1 ms)
-; instead of paying the ~207 ms LoadJSON, by overlapping the load with the
-; client's handshake/think time. Synchronization is WaitThread() only: the
-; worker writes every index global (gIndex*, gByName(), the records)
-; strictly before it ends, and no thread reads them until DocsIndexEnsure()'
-; s WaitThread returns - no mutex. PBMCP_PRELOAD=0 restores today's lazy
-; path byte for byte (runtime kill-switch).
-;
-; DEFAULT depends on the runtime, not the OS: overlapping the worker's PB
-; runtime calls (LoadJSON's ~215 ms parse, map inserts, DocsRecsBuild()'s
-; ReDim + ~5800 LCase allocations) with main-thread runtime use in the
-; request loop is only legal under a thread-safe runtime. The Windows build
-; (build.cmd) deliberately compiles WITHOUT /THREAD, and there the overlap
-; corrupted the heap: the process died mid-session with 0xC0000005 /
-; 0xC0000354 in ~8-15% of docs-call sessions - reproduced 2/24 piped
-; sessions, PBMCP_PRELOAD=0 24/24 clean (2026-11-06). A non-TS build
-; therefore defaults the preload OFF (lazy first-docs-call load, the
-; already-tested path - the WaitThread join itself was never the hazard;
-; the concurrent parse window starting at CreateThread was, and no race-
-; free worker restructure keeps a useful preload). A /THREAD build (Linux
-; --thread, REQUIRED there) keeps the warm preload default.
-;
-; Never-worse rule: a docs call arriving before the load finishes blocks on
-; the same worker, then DocsIndexInit() no-ops via gIndexReady - exactly the
-; lazy path's latency. DocsPreloadStart() is serve-mode only (main.pb, after
-; OpenConsole()); test/index/scan modes keep lazy init. Output-preserving:
-; preload changes WHEN DocsIndexInit() runs, not what it emits (under
-; PBMCP_DOCS_TIMING=1 the one [timing] index stderr line moves to startup;
-; stdout is never touched by the worker).
-; ---------------------------------------------------------------------------
-Global gPreloadOn.i = -1         ; -1 = unprobed; else 0 (off) / 1 (on)
-Global gPreloadThread.i = 0      ; CreateThread handle while running
-
-; Probe PBMCP_PRELOAD exactly once:
-;   "0"    -> off on every build (runtime kill-switch, unchanged)
-;   "1"    -> on on every build (explicit opt-in; known heap-corruption
-;             hazard on a non-TS runtime - see the section comment above)
-;   absent -> on only under a thread-safe runtime (#PB_Compiler_Thread);
-;             a non-TS build takes the lazy path by default.
-Procedure.i DocsPreloadOn()
-  If gPreloadOn = -1
-    CompilerIf #PB_Compiler_Thread
-      gPreloadOn = Bool(GetEnvironmentVariable("PBMCP_PRELOAD") <> "0")
-    CompilerElse
-      gPreloadOn = Bool(GetEnvironmentVariable("PBMCP_PRELOAD") = "1")
-    CompilerEndIf
-  EndIf
-  ProcedureReturn gPreloadOn
-EndProcedure
-
-; Worker body: run the one-shot lazy init in the background; that is all.
-; Never writes stdout. Unused parameter is the CreateThread contract
-; ("must take one parameter and cannot return anything").
-Procedure DocsPreloadThread(P.i)
-  DocsIndexInit()
-EndProcedure
-
-; Serve entry hook: start the worker once. A failed CreateThread simply
-; leaves gPreloadThread at 0 -> DocsIndexEnsure() stays on the lazy path.
-Procedure DocsPreloadStart()
-  If DocsPreloadOn() = 0 : ProcedureReturn : EndIf
-  gPreloadThread = CreateThread(@DocsPreloadThread(), 0)
-EndProcedure
-
-; Shutdown hook (0.3.0): wait for the one-shot worker before process
-; teardown. Without this, a serve session that ends before ANY docs call
-; (the common test-runner shape, and short-lived clients) tears the process
-; down mid-DocsIndexInit and dies with 0xC0000005 - reproduced 35/40 quick
-; sessions; DocsIndexEnsure() only waits when a docs tool was actually
-; called, so the wait must also live on the exit path. Bounded: the worker
-; is one LoadJSON (~200 ms) plus the record build. Same idempotent
-; wait-and-zero as DocsIndexEnsure().
-Procedure DocsPreloadStop()
-  If gPreloadThread
-    WaitThread(gPreloadThread)
-    gPreloadThread = 0
-  EndIf
-EndProcedure
-
-; Serve-path gate for every docs entry point: block until the preload
-; worker is done (immediate once it finished or was never started), then
-; run the idempotent init (no-op via gIndexReady when the worker already
-; did the work - identical outcome to today's direct DocsIndexInit()).
+; Keep index parsing and request handling on one thread to avoid shutdown races.
 Procedure DocsIndexEnsure()
-  If gPreloadThread
-    WaitThread(gPreloadThread)
-    gPreloadThread = 0
-  EndIf
   DocsIndexInit()
 EndProcedure
 
@@ -656,7 +639,7 @@ EndProcedure
 ; " (reference)" on the query is stripped first - pb_docs_search renders
 ; reference hits as "Title (reference) [reference]" and agents copy that
 ; display form into pb_command verbatim (found live 2026-10-11). Linear
-; scan: 103 titles, cold path, no map warranted.
+; scan over the cached titles and aliases.
 Procedure.i DocsFindReference(Name$)
   DocsIndexEnsure()
   If Not gIndexOk : ProcedureReturn 0 : EndIf
@@ -675,11 +658,8 @@ Procedure.i DocsFindReference(Name$)
   ProcedureReturn 0
 EndProcedure
 
-; DP scratch reused across calls (same single-writer discipline as
-; gCmdRecs: the request path runs strictly after DocsIndexEnsure()'s
-; WaitThread, so nothing can touch these concurrently). Procedure-local
-; Dim would allocate + zero three arrays per candidate - the dominant
-; churn left after the Mid$ removal. Grown on demand; never shrinks.
+; Reuse scratch on the single request thread instead of allocating three
+; arrays per candidate. Grown on demand; never shrinks.
 Global Dim gLevPrev.i(0)
 Global Dim gLevCurr.i(0)
 Global Dim gLevBc.i(0)

@@ -3,46 +3,31 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
-  statSync, writeFileSync,
+  writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import https from "node:https";
-import { tmpdir } from "node:os";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes } from "node:crypto";
+import { makeScratch } from "./scratch.mjs";
+import { assertTestTarget } from "./target.mjs";
+
+const suiteScratch = makeScratch("http");
 
 const exe = process.env.PBMCP_EXE || fileURLToPath(new URL(`../pbmcp${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+assertTestTarget(exe, dirname(dirname(fileURLToPath(import.meta.url))));
 const ACCEPT = "application/json, text/event-stream";
 const VERSION = "2025-11-25";
 const request = (id, method, params = {}) => ({ jsonrpc: "2.0", id, method, params });
 
-// Pin determinism: resolve the newest index-*.json in the per-OS cache dir
-// by mtime (docs_index.pb DocsFindNewestIndex rule) and pin it explicitly,
-// like test/run_tests.mjs - a PBMCP_EXE candidate has no index beside it.
-function resolveNewestIndex() {
-  const dir = process.platform === "win32"
-    ? join(process.env.LOCALAPPDATA, "purebasic-mcp")
-    : join(process.env.XDG_CACHE_HOME || join(process.env.HOME, ".cache"), "purebasic-mcp");
-  if (!existsSync(dir)) return null;
-  let best = null;
-  for (const name of readdirSync(dir)) {
-    if (!/^index-.*\.json$/.test(name)) continue;
-    const p = join(dir, name);
-    try {
-      const mtime = statSync(p).mtimeMs;
-      if (!best || mtime > best.mtime) best = { path: p, mtime };
-    } catch { /* unreadable entry - skip, like the loader */ }
-  }
-  return best?.path ?? null;
-}
-const pinnedIndex = resolveNewestIndex();
+// Pin docs lookups to the checked-in fixture unless the runner supplies one.
+const pinnedIndex = process.env.PUREBASIC_MCP_INDEX || join(dirname(fileURLToPath(import.meta.url)), "fixtures", "docs-index.json");
 const caddyExe = process.env.CADDY_EXE;
 const gatewayRequired = process.env.REQUIRE_HTTP_GATEWAY === "1";
 
-// Owned pbmcp-* workspace entries in the OS temp dir (cleanup evidence),
-// same signal the project suite asserts on.
 const tempDirs = () => {
   try { return readdirSync(tmpdir()).filter((name) => name.startsWith("pbmcp-")); }
   catch { return []; }
@@ -53,14 +38,25 @@ function put(root, path, content) {
   writeFileSync(full, content);
   return full;
 }
-function scratch(prefix) { return mkdtempSync(join(tmpdir(), prefix)); }
+function scratch(prefix) { return mkdtempSync(join(suiteScratch, prefix)); }
 
 async function freePort() {
-  const server = net.createServer();
-  await new Promise((resolve, reject) => server.listen(0, "127.0.0.1", (error) => error ? reject(error) : resolve()));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const server = net.createServer();
+    const port = 1024 + randomBytes(4).readUInt32BE() % (65000 - 1024 + 1);
+    try {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", resolve);
+      });
+      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      return port;
+    } catch (error) {
+      if (server.listening) server.close();
+      if (error.code !== "EADDRINUSE" && error.code !== "EACCES") throw error;
+    }
+  }
+  throw new Error("could not reserve an available TCP port in 64 attempts");
 }
 
 function makeCredentials(root, count = 1) {
@@ -118,7 +114,7 @@ async function startServer(t, port = undefined, { compilerTools = false, credent
   return { child, port, root, credentials, token: credentials.clients[0].token, tokenB: credentials.clients[1]?.token, get stdout() { return stdout; }, get stderr() { return stderr; } };
 }
 
-function post(port, value, headers = {}) {
+function post(port, value, headers = {}, onSent = undefined) {
   const body = typeof value === "string" ? value : JSON.stringify(value);
   const requestHeaders = { "Content-Type": "application/json", Accept: ACCEPT, Authorization: `Bearer ${authByPort.get(port) ?? ""}`, ...headers };
   if (requestHeaders.Authorization === null) delete requestHeaders.Authorization;
@@ -132,7 +128,7 @@ function post(port, value, headers = {}) {
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
     });
     req.on("error", reject);
-    req.end(body);
+    req.end(body, onSent);
   });
 }
 
@@ -173,6 +169,20 @@ function raw(port, chunks, { delay = 0, waitClose = true, unauthenticated = fals
   });
 }
 
+function rawPost(port, body, headers = {}) {
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  const lines = [
+    `POST /mcp HTTP/1.1`,
+    `Host: 127.0.0.1:${port}`,
+    `Content-Type: application/json`,
+    `Accept: ${headers.Accept ?? ACCEPT}`,
+    `MCP-Protocol-Version: ${VERSION}`,
+    `Content-Length: ${bytes.length}`,
+  ];
+  if (headers.authorization !== false) lines.push(`Authorization: Bearer ${headers.authorization ?? authByPort.get(port) ?? ""}`);
+  return raw(port, [Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1"), bytes], { unauthenticated: true });
+}
+
 function splitResponse(rawText) {
   const at = rawText.indexOf("\r\n\r\n");
   assert.notEqual(at, -1, `invalid HTTP response: ${rawText.slice(0, 500)}`);
@@ -181,7 +191,7 @@ function splitResponse(rawText) {
 }
 
 function gatewayConfig(root, port, backendPort) {
-  const install = readFileSync(fileURLToPath(new URL("../INSTALL.md", import.meta.url)), "utf8");
+  const install = readFileSync(fileURLToPath(new URL("../INSTALL.md", import.meta.url)), "utf8").replace(/\r\n?/g, "\n");
   const match = install.match(/```caddyfile\n([\s\S]*?# BEGIN PBMCP SECURE HTTP GATEWAY[\s\S]*?# END PBMCP SECURE HTTP GATEWAY[\s\S]*?)```/);
   assert.ok(match, "canonical Caddyfile block found in INSTALL.md");
   const storage = join(root, "caddy-storage").replaceAll("\\", "/");
@@ -325,7 +335,7 @@ test("http-profile: default HTTP exposes only documentation tools and denies dir
   const stdioMessages = stdio.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
   assert.deepEqual(JSON.parse(fullList.body).result.tools, stdioMessages.find((message) => message.id === 2).result.tools);
   const stdioInstructions = stdioMessages.find((message) => message.id === 1).result.instructions;
-  assert.equal(stdioInstructions, "Search before writing PureBasic (pb_docs_search, pb_command), verify every edit with pb_check, and use pb_run only for bounded console tests.");
+  assert.equal(stdioInstructions, "Use pb_command directly for known command names and pb_docs_search to discover names. Reuse documentation already retrieved in this session. Verify each coherent edit batch with pb_check before delivery; use pb_run for bounded noninteractive console tests.");
   const fullInit = await post(full.port, request(5, "initialize", { protocolVersion: VERSION, capabilities: {}, clientInfo: { name: "profile", version: "1" } }));
   assert.equal(JSON.parse(fullInit.body).result.instructions, stdioInstructions);
 });
@@ -413,9 +423,9 @@ test("http-protocol: initialization, requests, notifications, tools and framing"
   const listed = await post(server.port, request(2, "tools/list"), { "MCP-Protocol-Version": VERSION });
   assert.equal(listed.status, 200);
   assert.deepEqual(JSON.parse(listed.body).result.tools.map((tool) => tool.name), ["pb_docs_search", "pb_command"]);
-  const docs = await post(server.port, request(3, "tools/call", { name: "pb_docs_search", arguments: { query: "OpenConsole", library: "Console" } }), { "MCP-Protocol-Version": VERSION });
+  const docs = await post(server.port, request(3, "tools/call", { name: "pb_docs_search", arguments: { query: "OpenWindow", library: "Window" } }), { "MCP-Protocol-Version": VERSION });
   assert.equal(docs.status, 200, docs.body);
-  assert.match(docs.body, /OpenConsole/);
+  assert.match(docs.body, /OpenWindow/);
 
   const notify = await post(server.port, { jsonrpc: "2.0", method: "notifications/initialized" }, { "MCP-Protocol-Version": VERSION });
   assert.equal(notify.status, 202);
@@ -466,6 +476,118 @@ test("http-protocol: initialization, requests, notifications, tools and framing"
   assert.equal(fragmentedResponse.status, 200, fragmented.data);
   assert.equal(JSON.parse(fragmentedResponse.body).id, 9);
   assert.equal(server.stdout, "", "HTTP tool/protocol responses must not appear on stdout");
+});
+
+test("http-protocol: raw JSON validation runs before request, notification, and response handling", { concurrency: false }, async (t) => {
+  const server = await startServer(t);
+  const rejected = async (body, token = server.token) => {
+    const result = splitResponse((await rawPost(server.port, body, { authorization: token })).data);
+    assert.equal(result.status, 400, result.body);
+    assert.equal(JSON.parse(result.body).error.code, -32600, result.body);
+  };
+
+  const depth128 = `${"[".repeat(126)}0${"]".repeat(126)}`;
+  const atLimit = await post(server.port, `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":${depth128}}}`, { "MCP-Protocol-Version": VERSION });
+  assert.equal(atLimit.status, 200, atLimit.body);
+
+  const invalidUtf8 = Buffer.from('{"jsonrpc":"2.0","id":2,"method":"ping","params":{"x":"\xff"}}', "latin1");
+  await rejected(invalidUtf8);
+  await rejected(Buffer.from('{"jsonrpc":"2.0","id":3,"method":"ping","params":{"x":"a\0b"}}', "latin1"));
+  await rejected('{"jsonrpc":"2.0","method":"notifications/initialized","params":{"x":"\\u0000"}}');
+  await rejected(`{"jsonrpc":"2.0","method":"notifications/initialized","params":{"x":${"[".repeat(127)}0${"]".repeat(127)}}}`);
+  await rejected('{"jsonrpc":"2.0","id":4,"method":"ping","params":{"x":"\\uD800"}}');
+  await rejected('{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}');
+  await rejected('{"jsonrpc":"2.0","id":1.5,"method":"ping"}');
+  await rejected('{"jsonrpc":"2.0","id":9223372036854775808,"result":{}}', server.tokenB);
+  await rejected('{"jsonrpc":"2.0","id":1.5,"result":{}}', server.tokenB);
+  await rejected('{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}', server.tokenB);
+  await rejected('{"jsonrpc":"2.0","id":5,"result":{"x":"\\u0000"}}', server.tokenB);
+
+  for (const [id, token] of [
+    ["9223372036854775807", server.token],
+    ["9223372036854775807.0", server.token],
+    ["922337203685477580700e-2", server.tokenB],
+  ]) {
+    const response = splitResponse((await rawPost(server.port, `{"jsonrpc":"2.0","id":${id},"method":"ping"}`, { authorization: token })).data);
+    assert.equal(response.status, 200, response.body);
+    assert.match(response.body, /"id":9223372036854775807(?:,|})/, `integer boundary normalized from ${id}: ${response.body}`);
+  }
+});
+
+test("http-protocol: integer tool arguments retain decimal precision", { concurrency: false }, async (t) => {
+  const server = await startServer(t, undefined, { compilerTools: true });
+  for (const [name, key, token] of [
+    ["pb_docs_search", "limit", "1.0000000000000001"],
+    ["pb_docs_search", "limit", "25.0000000000000001"],
+    ["pb_run", "timeoutMs", "1000.0000000000000001"],
+    ["pb_run", "timeoutMs", "60000.0000000000000001"],
+  ]) {
+    const args = name === "pb_run" ? { file: join(server.root, "absent.pb") } : { query: "window" };
+    const body = JSON.stringify(request(1, "tools/call", { name, arguments: { ...args, [key]: "__integer__" } }))
+      .replace('"__integer__"', token);
+    const response = await post(server.port, body, { "MCP-Protocol-Version": VERSION });
+    assert.equal(response.status, 200, response.body);
+    const error = JSON.parse(response.body).error;
+    assert.equal(error?.code, -32602, response.body);
+    assert.equal(error.message, `Invalid arguments for tool ${name}: Expected integer, received ${token} at ${key}`);
+  }
+  const valid = await post(server.port,
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pb_docs_search","arguments":{"query":"window","limit":2e0}}}',
+    { "MCP-Protocol-Version": VERSION });
+  assert.equal(JSON.parse(valid.body).result?.isError, false, valid.body);
+});
+
+test("http-protocol: error responses require an exact integer code and a string message", { concurrency: false }, async (t) => {
+  const server = await startServer(t);
+  const invalid = [null, [], {}, { code: -32603 }, { message: "failure" },
+    { code: "-32603", message: "failure" }, { code: -32603, message: 12 },
+    { code: null, message: "failure" }, { code: true, message: "failure" },
+    { code: 1.5, message: "failure" }];
+  for (const error of invalid) {
+    const response = await post(server.port, { jsonrpc: "2.0", id: 1, error }, {
+      "MCP-Protocol-Version": VERSION,
+    });
+    assert.equal(response.status, 400, JSON.stringify(error));
+    assert.equal(JSON.parse(response.body).error.code, -32600);
+  }
+  for (const code of ["1.0000000000000001", "9007199254740993.5", "1e1000", "9223372036854775808.0",
+    "-32603", "-32603.0", "-3260300e-2", "9223372036854775807", "-9223372036854775808"]) {
+    const body = `{"jsonrpc":"2.0","id":"response","error":{"code":${code},"message":"failure","data":{"detail":"optional"}}}`;
+    const response = await post(server.port, body, {
+      "MCP-Protocol-Version": VERSION, Authorization: `Bearer ${server.tokenB}`,
+    });
+    const valid = ["-32603", "-32603.0", "-3260300e-2", "9223372036854775807", "-9223372036854775808"].includes(code);
+    assert.equal(response.status, valid ? 202 : 400, body);
+    if (valid) assert.equal(response.body, "");
+    else assert.equal(JSON.parse(response.body).error.code, -32600);
+  }
+});
+
+test("http-protocol: Accept quality values decide whether both response types are usable", { concurrency: false }, async (t) => {
+  const server = await startServer(t);
+  const cases = [
+    ["application/json;q=0, text/event-stream;q=0", 406],
+    ["application/json;q=0.000, text/event-stream;q=0.000", 406],
+    ["application/json;q=bogus, text/event-stream", 406],
+    ["application/json;q=1.001, text/event-stream", 406],
+    ["application/json;q=0.0000, text/event-stream", 406],
+    ["application/json;q=-0.1, text/event-stream", 406],
+    ["application/json;q=.5, text/event-stream", 406],
+    ['application/json;q="0.5", text/event-stream', 406],
+    ["application/json;q=0.5;q=0.8, text/event-stream", 406],
+    ["application/json;q=0.25, text/event-stream;q=0.5", 200],
+    ["application/json;q=0., text/event-stream;q=1.", 406],
+    ["application/json;q=1., text/event-stream;q=1.", 200],
+    ["application/json;q=0.001, text/event-stream;q=1.000", 200],
+    ["application/json;q=0, application/json;q=0.5, text/event-stream;q=0.5", 200],
+    ["text/event-stream;q=0.5, application/json;q=0, application/json;q=0.5", 200],
+  ];
+  for (let i = 0; i < cases.length; i++) {
+    const [accept, expected] = cases[i];
+    const token = i % 2 ? server.tokenB : server.token;
+    const result = splitResponse((await rawPost(server.port, JSON.stringify(request(i, "ping")), { Accept: accept, authorization: token })).data);
+    assert.equal(result.status, expected, `${accept}: ${result.body}`);
+  }
 });
 
 test("http-security: loopback policy, method/path rejection, framing and resource bounds", { concurrency: false }, async (t) => {
@@ -612,9 +734,9 @@ test("http-integration: staged multi-file project end to end; schemas match stdi
   assert.equal(list.status, 200);
   assert.deepEqual(JSON.parse(list.body).result.tools, stdioTools, "HTTP tools/list must equal stdio tools/list");
 
-  const docs = await toolsCall(server.port, 3, "pb_docs_search", { query: "OpenConsole", library: "Console" });
+  const docs = await toolsCall(server.port, 3, "pb_docs_search", { query: "OpenWindow", library: "Window" });
   assert.notEqual(docs.result.isError, true, docs.text);
-  assert.match(docs.text, /OpenConsole/);
+  assert.match(docs.text, /OpenWindow/);
 
   // Explicit encompassing root, nested sources, parent include, assets and
   // (on Windows) an executable-relative DLL - staged, compiled and run inside
@@ -696,16 +818,30 @@ test("http-integration: identical ids across clients stay isolated; disconnect i
     assert.match(b.text, /client-beta/);
     assert.doesNotMatch(b.text, /client-alpha/);
 
-    // Disconnect mid-run: a bounded run on a socket that goes away. The
-    // server must still finish the tool, clean its owned workspace and
-    // serve the next client without rerouting output.
-    const entryC = put(root, "c/main.pb", ["EnableExplicit", "Repeat", "ForEver", ""].join("\n"));
+    // Disconnect after the program itself writes a marker, so cleanup cannot
+    // pass merely because the unauthenticated request never dispatched.
+    const marker = join(root, "program-started.marker").replaceAll("\\", "/");
+    const markerLiteral = marker.replaceAll('"', '""');
+    const entryC = put(root, "c/main.pb", "\uFEFF" + [
+      "EnableExplicit",
+      `If CreateFile(0, "${markerLiteral}")`,
+      '  WriteStringN(0, "started")',
+      "  CloseFile(0)",
+      "EndIf",
+      "Delay(2500)",
+      "End",
+      "",
+    ].join("\n"));
     const socket = net.connect(server.port, "127.0.0.1");
     await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
-    const body = JSON.stringify(request(77, "tools/call", { name: "pb_run", arguments: { file: entryC, timeoutMs: 1500 } }));
-    const head = `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nContent-Type: application/json\r\nAccept: ${ACCEPT}\r\nMCP-Protocol-Version: ${VERSION}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
+    const body = JSON.stringify(request(77, "tools/call", { name: "pb_run", arguments: { file: entryC, timeoutMs: 5000 } }));
+    const head = `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nAuthorization: Bearer ${server.token}\r\nContent-Type: application/json\r\nAccept: ${ACCEPT}\r\nMCP-Protocol-Version: ${VERSION}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
     socket.write(head + body);
-    setTimeout(() => socket.destroy(), 300);
+    const startedDeadline = Date.now() + 30000;
+    while (Date.now() < startedDeadline && !existsSync(marker)) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(readFileSync(marker, "utf8").trim(), "started", "authenticated run reached program entry");
+    assert.ok(tempDirs().some((name) => !before.includes(name)), "staging workspace exists while the disconnected run is active");
+    socket.destroy();
     const deadline = Date.now() + 30000;
     let leftovers = [];
     while (Date.now() < deadline) {
@@ -720,6 +856,46 @@ test("http-integration: identical ids across clients stay isolated; disconnect i
     assert.match(survivor.text, /client-alpha/);
     assert.doesNotMatch(survivor.text, /client-beta/);
     assert.equal(server.stdout, "", "no response leakage to stdout");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("http-integration: cancellation is acknowledged after the active tool finishes", { concurrency: false }, async (t) => {
+  const server = await startServer(t, undefined, { compilerTools: true });
+  const root = scratch("pb-http-cancel-");
+  try {
+    const started = join(root, "started.marker");
+    const release = join(root, "release.marker");
+    const entry = put(root, "main.pb", "\uFEFF" + [
+      "EnableExplicit",
+      "If OpenConsole() = 0 : End 1 : EndIf",
+      "If CreateFile(0, ProgramParameter(0)) = 0 : End 2 : EndIf",
+      "CloseFile(0)",
+      "Define started.i = ElapsedMilliseconds()",
+      "While FileSize(ProgramParameter(1)) = -1",
+      "  If ElapsedMilliseconds() - started >= 5000 : End 3 : EndIf",
+      "  Delay(10)",
+      "Wend",
+      'PrintN("completed after HTTP cancellation")',
+      "CloseConsole()",
+      "",
+    ].join("\n"));
+    const running = toolsCall(server.port, "active", "pb_run", { file: entry, args: [started, release], timeoutMs: 10000 });
+    const deadline = Date.now() + 10000;
+    while (!existsSync(started) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(existsSync(started), "program started before cancellation was sent");
+    let cancellation;
+    await new Promise((resolve, reject) => {
+      cancellation = post(server.port, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "active" } }, VERSION_HEADER, resolve);
+      cancellation.catch(reject);
+    });
+    // Release only after the cancellation request has been written to its socket.
+    writeFileSync(release, "finish");
+    const [completed, acknowledged] = await Promise.all([running, cancellation]);
+    assert.equal(completed.result.isError, false, completed.text);
+    assert.match(completed.text, /completed after HTTP cancellation/);
+    assert.equal(acknowledged.status, 202);
+    assert.equal(acknowledged.body, "");
+    assert.equal(server.stdout, "", "HTTP responses never appear on stdout");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -792,9 +968,9 @@ test("http-gateway: canonical Caddy config preserves the trust boundary over ver
   const initialized = await httpsRequest(gatewayPort, gateway.ca, "/mcp", { headers: auth, body: JSON.stringify(request(3, "initialize", { protocolVersion: VERSION, capabilities: {}, clientInfo: { name: "gateway", version: "1" } })) });
   assert.equal(initialized.status, 200, initialized.body);
   assert.equal(JSON.parse(initialized.body).result.protocolVersion, VERSION);
-  const docs = await httpsRequest(gatewayPort, gateway.ca, "/mcp", { headers: auth, body: JSON.stringify(request(4, "tools/call", { name: "pb_docs_search", arguments: { query: "OpenConsole", library: "Console" } })) });
+  const docs = await httpsRequest(gatewayPort, gateway.ca, "/mcp", { headers: auth, body: JSON.stringify(request(4, "tools/call", { name: "pb_docs_search", arguments: { query: "OpenWindow", library: "Window" } })) });
   assert.equal(docs.status, 200, docs.body);
-  assert.match(docs.body, /OpenConsole/);
+  assert.match(docs.body, /OpenWindow/);
   const deniedTool = await httpsRequest(gatewayPort, gateway.ca, "/mcp", { headers: auth, body: JSON.stringify(request(5, "tools/call", { name: "pb_run", arguments: {} })) });
   assert.equal(deniedTool.status, 200, deniedTool.body);
   assert.equal(JSON.parse(deniedTool.body).result.isError, true);
