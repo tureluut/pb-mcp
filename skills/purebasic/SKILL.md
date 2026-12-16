@@ -45,6 +45,12 @@ before writing code — load only the sections the task needs.
 - Keywords (`If`, `For`, `Define`, …) take no `()`; functions always require
   `()` even with zero arguments: `EventWindow()` is a call, `EventWindow` is a
   variable.
+- `For` loop variables must be integers: a float control variable fails with
+  `An integer assignment is expected after 'For'`. Loop an integer index and
+  multiply (`gx = ix * pitch`) instead of `For gx.d = 0 To w Step 8`.
+- `And`/`Or` do not short-circuit — every operand is evaluated. Never chain a
+  side-effecting call into a compound condition
+  (`If ok Or StartVectorDrawing(...) = 0` still calls it); use nested `If`s.
 
 ## Minimal single-window GUI skeleton
 
@@ -87,6 +93,8 @@ End
 - Arrays: `Dim values.f(10)` — parentheses with a size, no `As` clause.
   `Dim Count As Integer` is a syntax error. Indexing is 0-based and `Dim n(10)`
   allocates 11 elements.
+- `Dim` inside a procedure creates a **local** array — there is no `Protected
+  Dim`; fine for small per-call lookup tables.
 - Dynamic collections: `NewList items.s()` / `NewMap ages.i()`, iterated with
   `ForEach items() … Next`. There are no list/dict literals.
 - Scope: main-level `Define` scalars and ordinary arrays, lists, and maps are
@@ -96,6 +104,16 @@ End
   isolate names, not threads or ownership, and do not inherit a file-level
   `EnableExplicit` — see the Modules section of the best-practices reference
   for API boundaries, declaration order, and init/shutdown.
+- Module scopes cannot see main-scope constants: mirror the value as a
+  module-local `#Constant` (with a keep-in-sync comment) or pass it in as a
+  parameter. Error shape: `Constant not found: #NAME` pointing into the
+  included file.
+- Main-scope resolution is strictly top-down — textual order is load-bearing.
+  A procedure referencing a `Global` declared later fails with `With
+  'EnableExplicit', variables have to be declared: <name>` (keep shared
+  `Global`s in the top globals block); calling a procedure defined later
+  fails with `<Name>() is not a function, array, list, map or macro` — add a
+  forward `Declare <Name>()` above the first caller.
 - `Read` can fill a visible scalar or array element. In a procedure,
   `Read.i grid(x)` works when `grid()` is global or shared. Match the read
   type to the stored data and ensure the data position is valid.
@@ -106,6 +124,9 @@ End
 
 - `Procedure[.<type>] Name(param.i, text.s) … EndProcedure`. The type after
   `Procedure` is the return type: `Procedure.s Join(a.s, b.s)`.
+- `$` suffixes are not valid on procedure names — string suffixes belong on
+  variables only (`name$`). Declare the return type after the name:
+  `Procedure.s Join(a.s, b.s)`, never `Procedure Join$(a.s, b.s)`.
 - Return with `ProcedureReturn value` — never by assigning to the procedure
   name. `ProcedureReturn` exits immediately.
 - Trailing parameters may have constant default values: `Procedure
@@ -153,6 +174,15 @@ End
   so build each supported OS/architecture/backend target. Note:
   `CompilerEndSelect`, not `EndCompilerSelect`.
 
+## Vector and raster drawing
+
+- Match the closer to the output: vector sections
+  (`StartVectorDrawing(CanvasVectorOutput/ImageVectorOutput(…))`) end with
+  `StopVectorDrawing()`; raster sections (`StartDrawing(…Output())`) end with
+  `StopDrawing()`. Never close a vector section with `StopDrawing()`: it
+  compiles, and `CanvasOutput` still reads the pixels back, but the on-screen
+  canvas paints blank because the blit source is never committed.
+
 ## Resource cleanup pairs (open ↔ free)
 
 | Acquire | Release |
@@ -182,6 +212,8 @@ connections).
 - Recommended defaults: procedures `PascalCase`, variables `camelCase`,
   constants `#ALL_CAPS` — follow the target project's existing style when it
   differs.
+- Identifiers are case-insensitive: `bandFill` and `BandFill()` are the same
+  name and can collide — keep one spelling per identifier.
 - Path/file splitting is `…Part()`-suffixed: `GetExtensionPart("a.pb")` →
   `"pb"` (no dot), plus `GetFilePart()`, `GetPathPart()`. `GetExtension()`
   does not exist — search instead of guessing names.
